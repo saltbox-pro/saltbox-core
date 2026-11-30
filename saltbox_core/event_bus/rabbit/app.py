@@ -24,6 +24,8 @@ from saltbox_core.minion_collections.services.extra_data import get_extra_data_s
 from saltbox_core.minion_collections.services.extra_data_category import get_extra_data_category_service
 from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_core.pillars.repository import get_pillar_repository
+from saltbox_core.pillars.services.pillar import get_pillar_service
+from saltbox_core.pillars.services.pillar_crypto import get_pillar_crypto_service
 from saltbox_core.task_templates.repositories.template import get_task_template_repository
 from saltbox_core.task_templates.services.template import get_task_tpl_service
 from saltbox_core.tasks.repositories.task import get_task_repository
@@ -66,6 +68,12 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
 
     task_template_repository = get_task_template_repository(db=mongo_db)
     pillar_repository = get_pillar_repository(db=mongo_db)
+    pillar_service = get_pillar_service(
+        repo=pillar_repository,
+        minion_service=minion_service,
+        collection_service=collection_service,
+        crypto_service=get_pillar_crypto_service(),
+    )
     task_template_service = get_task_tpl_service(repo=task_template_repository, pillar_repo=pillar_repository)
     task_minion_repository = get_task_minion_repository(db=mongo_db)
     task_minion_service = get_task_minion_service(repo=task_minion_repository, rdb=redis_db)
@@ -88,6 +96,7 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
         collections_service=collection_service,
         minion_service=minion_service,
         job_service=job_service,
+        pillar_service=pillar_service,
     )
 
     context.set_global('service_name', 'core')
