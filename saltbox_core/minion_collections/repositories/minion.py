@@ -1,7 +1,7 @@
 import re
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, ClassVar, cast, overload
+from datetime import timedelta
+from typing import Annotated, Any, ClassVar, overload
 
 import pymongo
 from fastapi import Depends
@@ -85,23 +85,19 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
     async def last_activity_seconds_query_override(
         self, field_name: str, field_match: re.Match, field_value: Any, full_raw_query: dict
     ) -> dict[str, Any]:
-        field_name_override = 'last_activity'
+        now = utc_now()
+        if not isinstance(field_value, dict):
+            return {'last_activity': now - timedelta(seconds=float(field_value))}
 
-        if isinstance(field_value, dict):
-            lookup = cast(str, next(iter(field_value)))
-            value = field_value[lookup]
-
-            if lookup in ['$in', '$nin']:
-                return {
-                    field_name_override: {
-                        lookup: [datetime.now(UTC) - timedelta(seconds=float(item_val)) for item_val in value]
-                    }
-                }
+        reversed_lookup = {'$lt': '$gt', '$lte': '$gte', '$gt': '$lt', '$gte': '$lte'}
+        conditions: dict[str, Any] = {}
+        for lookup, value in field_value.items():
+            if lookup in ('$in', '$nin'):
+                conditions[lookup] = [now - timedelta(seconds=float(item)) for item in value]
             else:
-                lookup = {'$lt': '$gt', '$lte': '$gte', '$gt': '$lt', '$gte': '$lte'}.get(lookup, lookup)
-                return {field_name_override: {lookup: datetime.now(UTC) - timedelta(seconds=float(value))}}
-        else:
-            return {field_name_override: datetime.now(UTC) - timedelta(seconds=float(field_value))}
+                date_lookup = reversed_lookup[lookup] if lookup in reversed_lookup else lookup
+                conditions[date_lookup] = now - timedelta(seconds=float(value))
+        return {'last_activity': conditions}
 
     async def is_never_active_query_override(
         self, field_name: str, field_match: re.Match, field_value: Any, full_raw_query: dict

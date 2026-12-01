@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -94,6 +94,19 @@ async def test_expanded_query_is_prepared_by_other_overrides(minion_repo, add_co
 
     assert list(query['$or'][0]) == ['last_activity']
     assert isinstance(query['$or'][0]['last_activity']['$gt'], datetime)
+
+
+@pytest.mark.parametrize('bounds', [{'$gte': 1, '$lte': 5}, {'$lte': 5, '$gte': 1}])
+async def test_last_activity_seconds_between(minion_repo, mocker, bounds):
+    now = datetime(2026, 1, 1, tzinfo=UTC)
+    mocker.patch('saltbox_core.minion_collections.repositories.minion.utc_now', return_value=now)
+    for age in (0, 1, 3, 5, 6):
+        await minion_repo.collection.insert_one({'_id': age, 'last_activity': now - timedelta(seconds=age)})
+    await minion_repo.collection.insert_one({'_id': 'never', 'last_activity': None})
+
+    query = await minion_repo.__prepare_query__({'last_activity_seconds': bounds})
+
+    assert {doc['_id'] async for doc in minion_repo.collection.find(query)} == {1, 3, 5}
 
 
 @pytest.mark.parametrize(
