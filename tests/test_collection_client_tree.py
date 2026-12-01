@@ -32,17 +32,25 @@ async def test_client_tree_availability(mocked_db):
     assert len(tree) == 1
     assert tree[0].id == root
     assert tree[0].is_available is False
-    assert [node.id for node in tree[0].children] == [parent]
-    branch = tree[0].children[0]
+    assert tree[0].is_member is False
+    branches = {node.id: node for node in tree[0].children}
+    assert branches.keys() == {parent, other}
+    assert branches[other].is_member is False
+    branch = branches[parent]
+    assert branch.is_member is False
     assert branch.is_available is True
     assert [node.id for node in branch.children] == [leaf]
     assert branch.children[0].is_available is False
+    assert branch.children[0].is_member is True
     assert branch.children[0].minions_count == 1
     filtered = await service.get_available_tree(opa, collection_ids=ids)
     assert [node.id for node in filtered] == [parent]
     assert filtered[0].is_available is True
     assert filtered[0].children == []
-    assert await service.get_available_tree({}, collection_ids=[]) == []
+    empty = await service.get_available_tree({}, collection_ids=[])
+    nodes = [empty[0], *empty[0].children, *(leaf_node for child in empty[0].children for leaf_node in child.children)]
+    assert {node.id for node in nodes} == {root, parent, leaf, other}
+    assert all(node.is_member is False for node in nodes)
     assert await memberships.get_minion_collection_ids(PyObjectId()) == []
     assert await service.get_available_tree({'_id': PyObjectId()}) == []
     full = await service.get_available_tree(opa, only_available=False)

@@ -88,7 +88,7 @@ class TaskMinionForRequirementsCheckSchema(IDMixin):
 
 class TaskForTaskMinionMinionSchema(IDMixin):
     description: str = Field(title='Description', default='')
-    weight: int = Field(title='Weight', default=1000, exclude=True)
+    weight: int = Field(title='Weight', default=1000)
     requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
 
 
