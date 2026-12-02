@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -46,6 +46,12 @@ class MinionFilterValuesBody(UniqueValuesBaseBody):
             raise SaltBoxValidationException(msg)
 
         return value
+
+
+class GeneralFilterValuesBody(UniqueValuesBaseBody):
+    field: Literal['minion_id', 'master', 'last_activity', 'created', 'modified'] = Field(
+        description='Field name to get unique values'
+    )
 
 
 class ExtraFilterValuesBody(UniqueValuesBaseBody, ExtraDataCategoryRefMixin):
@@ -98,5 +104,6 @@ class MinionFilterSchema(BaseModel):
 
 class FiltersActions(StrEnum):
     UNIQUE_GRAIN_VALUES = 'unique_grain_values'
+    UNIQUE_GENERAL_VALUES = 'unique_general_values'
     UNIQUE_EXTRA_VALUES = 'unique_extra_values'
     GET_SCHEMA = 'get_schema'

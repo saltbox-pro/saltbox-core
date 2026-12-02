@@ -1,15 +1,20 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import mongomock
 import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 
 from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
+from saltbox_core.minion_collections.routers.filters import router
 from saltbox_core.minion_collections.schemas.extra_data_category import ExtraDataCategoryModel
 from saltbox_core.minion_collections.schemas.filter import ExtraFilterValuesBody, MinionFilterValuesBody
+from saltbox_core.minion_collections.services.collection import get_collection_service
 from saltbox_core.minion_collections.services.extra_data import ExtraDataService
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.exceptions import SaltBoxValidationException
@@ -145,6 +150,96 @@ async def test_not_grain_field_returns_empty():
 def test_malformed_grain_field_is_rejected(field):
     with pytest.raises(SaltBoxValidationException):
         MinionFilterValuesBody(field=field)
+
+
+@pytest.fixture
+def general_values_client():
+    docs = [
+        {'minion_id': 'node-a', 'master': 'master-a', 'grains': {'os': 'ALT'}},
+        {'minion_id': 'node-a', 'master': 'master-b', 'grains': {'os': 'ALT'}},
+        {'minion_id': 'node-b', 'master': 'master-a', 'grains': {'os': 'ALT'}},
+        {'minion_id': 'node-c', 'master': 'master-c', 'grains': {'os': 'ALT'}},
+        {'minion_id': 'node-d', 'master': 'master-d', 'grains': {'os': 'Ubuntu'}},
+        {'minion_id': '', 'master': '', 'grains': {'os': 'ALT'}},
+        {'minion_id': None, 'master': None, 'grains': {'os': 'ALT'}},
+        {'grains': {'os': 'ALT'}},
+    ]
+    last_activity_times = [
+        datetime(2026, 12, 2, tzinfo=UTC),
+        datetime(2026, 12, 2, 23, 59, 59, 999_000, tzinfo=UTC),
+        datetime(2026, 12, 3, tzinfo=UTC),
+    ]
+    for doc, timestamp in zip(docs[:3], last_activity_times, strict=True):
+        doc.update(
+            last_activity=timestamp,
+            created=timestamp - timedelta(days=2),
+            modified=timestamp - timedelta(days=1),
+        )
+    repository = MinionRepository.__new__(MinionRepository)
+    collection = SimpleNamespace(full_query={'grains.os': 'ALT'})
+    collection_service = SimpleNamespace(get_by_slug=AsyncMock(return_value=collection))
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_collection_service] = lambda: collection_service
+    app.dependency_overrides[get_minion_service] = lambda: MinionService(repository)
+
+    with patch.object(MinionRepository, 'collection', _Collection(docs)), TestClient(app) as client:
+        yield client, collection_service
+
+
+@pytest.mark.parametrize(('field', 'prefix'), [('minion_id', 'node'), ('master', 'master')])
+def test_general_values_respect_filters_and_pagination(general_values_client, field, prefix):
+    client, collection_service = general_values_client
+    request = {
+        'field': field,
+        'collection_slug': 'demo',
+        'query': {'minion_id': {'$ne': 'node-c'}},
+        'skip': 1,
+        'limit': 1,
+    }
+    response = client.post('/filters/unique-general-values', json=request)
+
+    assert response.status_code == 200
+    assert response.json() == {'total': 2, 'data': [{'value': f'{prefix}-b', 'count': 1}]}
+    collection_service.get_by_slug.assert_awaited_once_with('demo')
+
+    response = client.post('/filters/unique-general-values', json={**request, 'skip': 0})
+
+    assert response.status_code == 200
+    assert response.json() == {'total': 2, 'data': [{'value': f'{prefix}-a', 'count': 2}]}
+
+
+@pytest.mark.parametrize(
+    ('field', 'day', 'next_day'),
+    [
+        ('last_activity', '2026-12-02', '2026-12-03'),
+        ('created', '2026-11-30', '2026-12-01'),
+        ('modified', '2026-12-01', '2026-12-02'),
+    ],
+)
+def test_general_date_values_match_utc_day_filter(general_values_client, field, day, next_day):
+    client, _ = general_values_client
+    response = client.post('/filters/unique-general-values', json={'field': field})
+
+    assert response.status_code == 200
+    assert response.json() == {'total': 2, 'data': [{'value': day, 'count': 2}, {'value': next_day, 'count': 1}]}
+
+    response = client.post(
+        '/filters/unique-general-values',
+        json={'field': field, 'query': {field: {'$gte': day, '$lt': next_day}}},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {'total': 1, 'data': [{'value': day, 'count': 2}]}
+
+
+def test_general_values_rejects_other_fields(general_values_client):
+    client, collection_service = general_values_client
+
+    response = client.post('/filters/unique-general-values', json={'field': 'grains.os'})
+
+    assert response.status_code == 422
+    collection_service.get_by_slug.assert_not_awaited()
 
 
 def _category(category_type):

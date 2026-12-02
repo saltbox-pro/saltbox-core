@@ -224,6 +224,20 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
 
         return UniqueValuesResponse.model_validate({'total': total, 'data': data})
 
+    async def get_unique_general_values(
+        self, field: str, query: dict[str, Any], skip: int = 0, limit: int | None = None
+    ) -> UniqueValuesResponse:
+        kind = UniqueValueKind.DATE if field in ('last_activity', 'created', 'modified') else UniqueValueKind.VALUE
+        total, data = await self.repo.get_unique_values(
+            query=await self.repo.__prepare_query__(query),
+            field=field,
+            kind=kind,
+            skip=skip,
+            limit=limit or 0,
+        )
+
+        return UniqueValuesResponse.model_validate({'total': total, 'data': data})
+
     async def get_targeting_masters(
         self, query: dict[str, Any], sort: dict[str, SortOrder] | None = None
     ) -> list[dict[str, Any]]:

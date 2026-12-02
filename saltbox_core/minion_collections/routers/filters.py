@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends
 from saltbox_core.minion_collections.schemas.filter import (
     ExtraFilterValuesBody,
     FiltersActions,
+    GeneralFilterValuesBody,
     MinionFilterGroup,
     MinionFilterOperatorsSchema,
     MinionFilterSchema,
@@ -78,6 +79,29 @@ async def unique_field_values(
     collection = await collection_service.get_by_slug(body.collection_slug)
 
     return await minion_service.get_unique_grain_values(
+        field=body.field,
+        query={'$and': [collection.full_query, body.query]},
+        skip=body.skip,
+        limit=body.limit,
+    )
+
+
+@router.post(
+    '/unique-general-values',
+    operation_id='filter_general_values',
+    openapi_extra=GatewayEndpointConfig(
+        policy='core.filters.unique_general_values',
+        action=FiltersActions.UNIQUE_GENERAL_VALUES,
+    ).model_dump(by_alias=True),
+)
+async def unique_general_field_values(
+    body: GeneralFilterValuesBody,
+    collection_service: Annotated[CollectionService, Depends(get_collection_service)],
+    minion_service: Annotated[MinionService, Depends(get_minion_service)],
+) -> UniqueValuesResponse:
+    collection = await collection_service.get_by_slug(body.collection_slug)
+
+    return await minion_service.get_unique_general_values(
         field=body.field,
         query={'$and': [collection.full_query, body.query]},
         skip=body.skip,

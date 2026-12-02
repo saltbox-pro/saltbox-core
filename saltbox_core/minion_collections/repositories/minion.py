@@ -312,7 +312,19 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         *,
         session: MongoAsyncClientSession | None = None,
     ) -> tuple[int, list[dict[str, Any]]]:
-        pipeline = [{'$match': query}, *build_unique_values_stages(f'grains.{grain}', '_id', kind)]
+        return await self.get_unique_values(query, f'grains.{grain}', kind, skip, limit, session=session)
+
+    async def get_unique_values(
+        self,
+        query: dict[str, Any],
+        field: str,
+        kind: UniqueValueKind,
+        skip: int = 0,
+        limit: int = 0,
+        *,
+        session: MongoAsyncClientSession | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        pipeline = [{'$match': query}, *build_unique_values_stages(field, '_id', kind)]
 
         return await self.aggregate_paginated(pipeline, skip, limit, session=session)
 
