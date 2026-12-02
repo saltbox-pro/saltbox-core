@@ -233,6 +233,53 @@ def test_general_date_values_match_utc_day_filter(general_values_client, field, 
     assert response.json() == {'total': 1, 'data': [{'value': day, 'count': 2}]}
 
 
+@pytest.mark.parametrize(
+    ('field', 'day'),
+    [
+        ('last_activity', '2026-12-02'),
+        ('created', '2026-11-30'),
+        ('modified', '2026-12-01'),
+    ],
+)
+@pytest.mark.parametrize(
+    ('operator', 'time_suffix', 'expected'),
+    [
+        pytest.param('$gt', '', [{'value': 'node-b', 'count': 1}], id='gt-date'),
+        pytest.param('$lte', '', [{'value': 'node-a', 'count': 2}], id='lte-date'),
+        pytest.param(
+            '$gt',
+            'T00:00:00.000Z',
+            [{'value': 'node-a', 'count': 1}, {'value': 'node-b', 'count': 1}],
+            id='gt-timestamp',
+        ),
+        pytest.param('$lte', 'T00:00:00.000Z', [{'value': 'node-a', 'count': 1}], id='lte-timestamp'),
+    ],
+)
+def test_general_date_filter_uses_utc_boundaries(general_values_client, field, day, operator, time_suffix, expected):
+    client, _ = general_values_client
+    response = client.post(
+        '/filters/unique-general-values',
+        json={'field': 'minion_id', 'query': {field: {operator: day + time_suffix}}},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {'total': len(expected), 'data': expected}
+
+
+def test_general_date_filter_combines_offset_timestamp_and_date(general_values_client):
+    client, _ = general_values_client
+    response = client.post(
+        '/filters/unique-general-values',
+        json={
+            'field': 'minion_id',
+            'query': {'last_activity': {'$gt': '2026-12-03T02:59:59.999+03:00', '$lte': '2026-12-03'}},
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {'total': 1, 'data': [{'value': 'node-b', 'count': 1}]}
+
+
 def test_general_values_rejects_other_fields(general_values_client):
     client, collection_service = general_values_client
 
