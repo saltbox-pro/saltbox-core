@@ -110,8 +110,8 @@ async def unique_extra_field_values(
         return UniqueValuesResponse(total=0, data=[])
 
     return await extra_data_service.get_unique_values(
-        category,
-        body.field,
+        category=category,
+        field_name=body.field,
         query={'$and': [collection.full_query, body.query]},
         skip=body.skip,
         limit=body.limit,

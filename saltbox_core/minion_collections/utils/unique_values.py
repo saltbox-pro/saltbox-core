@@ -38,6 +38,7 @@ def build_unique_values_stages(value_path: str, minion_path: str, kind: UniqueVa
 
     stages.extend(
         [
+            {'$match': {'value': {'$exists': True, '$nin': [None, '']}}},
             {'$group': {'_id': {'value': '$value', 'minion': '$minion'}}},
             {'$group': {'_id': '$_id.value', 'count': {'$sum': 1}}},
             {'$project': {'_id': 0, 'value': '$_id', 'count': 1}},

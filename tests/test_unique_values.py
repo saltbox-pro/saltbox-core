@@ -40,6 +40,20 @@ def _values(data):
     return {item['value']: item['count'] for item in data}
 
 
+@pytest.mark.parametrize('valid', [0, False, 'ALT'])
+@pytest.mark.asyncio
+async def test_grain_page_excludes_empty_values(valid):
+    docs = [{'grains': {'custom': value}} for value in ('', None, valid)]
+    docs.append({'grains': {}})
+    repository = MinionRepository.__new__(MinionRepository)
+
+    with patch.object(MinionRepository, 'collection', _Collection(docs)):
+        total, data = await repository.get_unique_grain_values({}, 'custom', UniqueValueKind.VALUE, limit=1)
+
+    assert total == 1
+    assert data == [{'value': valid, 'count': 1}]
+
+
 async def _grain_values(grain, kind, skip=0, limit=0):
     docs = [
         {
@@ -162,7 +176,7 @@ async def _static_values(field_name):
             'extra_static': {
                 'manual': {
                     'monitors': [
-                        _static_item({'room': '101', 'tags': ['a', 'b'], 'bought': datetime(2026, 1, 2, 10)}),
+                        _static_item({'room': '101', 'tags': ['', 'a', None, 'b'], 'bought': datetime(2026, 1, 2, 10)}),
                         _static_item({'room': '101', 'tags': ['a'], 'bought': datetime(2026, 1, 2, 18)}),
                     ]
                 }
@@ -191,9 +205,10 @@ async def test_static_values_count_each_minion_once():
 
 
 @pytest.mark.asyncio
-async def test_static_list_values():
+async def test_static_list_values_exclude_empty_items():
     result = await _static_values('tags')
 
+    assert result.total == 2
     assert {item.value: item.count for item in result.data} == {'a': 2, 'b': 1}
 
 
@@ -201,7 +216,7 @@ async def test_static_list_values():
 async def test_static_datetime_values_are_grouped_by_day():
     result = await _static_values('bought')
 
-    assert {item.value: item.count for item in result.data} == {'2026-01-02': 1, None: 1}
+    assert {item.value: item.count for item in result.data} == {'2026-01-02': 1}
 
 
 @pytest.mark.parametrize('field_name', ['specs', 'unknown'])
@@ -257,7 +272,7 @@ async def test_aggregated_category_field_values():
 async def test_aggregated_minion_field_values_are_limited_by_minions():
     result = await _aggregated_values('serial', [MINION_1, MINION_3])
 
-    assert {item.value: item.count for item in result.data} == {'SN1': 1, 'SN2': 1, None: 1}
+    assert {item.value: item.count for item in result.data} == {'SN1': 1, 'SN2': 1}
 
 
 @pytest.mark.parametrize(
