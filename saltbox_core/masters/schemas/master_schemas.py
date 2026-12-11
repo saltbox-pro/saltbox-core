@@ -65,6 +65,12 @@ class MasterMasterIdOnlySchema(IDMixin):
 # REST
 
 
+class MasterRenameSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid', str_strip_whitespace=True)
+
+    title: str = Field(title='Title', min_length=3)
+
+
 class MasterViewSchema(CreatedModifiedMixin, MasterEditableFieldsMixin, MasterReadOnlyFieldsMixin, IDMixin, BaseModel):
     minions_count: int = Field(title='Minions count', default=0)
     never_active_minions_count: int = Field(title='Never active minions count', default=0)
@@ -85,3 +91,4 @@ class MastersActions(StrEnum):
     READ = 'read'
     ACCEPT = 'accept'
     REJECT = 'reject'
+    RENAME = 'rename'

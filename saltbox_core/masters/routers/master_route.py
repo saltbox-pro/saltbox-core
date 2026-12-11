@@ -3,7 +3,13 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends
 
 from saltbox_core.event_bus.redis.masters_bus import notify_master_on_repos_update
-from saltbox_core.masters.schemas.master_schemas import MasterListBody, MasterModel, MastersActions, MasterViewSchema
+from saltbox_core.masters.schemas.master_schemas import (
+    MasterListBody,
+    MasterModel,
+    MasterRenameSchema,
+    MastersActions,
+    MasterViewSchema,
+)
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse
@@ -87,3 +93,20 @@ async def master_reject(
 ) -> MasterViewSchema:
     master: MasterModel = await master_service.reject(mid)
     return await master_service.get(query=master.id, projection_model=MasterViewSchema)
+
+
+@router.post(
+    '/{mid}/rename',
+    operation_id='master_rename',
+    openapi_extra=GatewayEndpointConfig(
+        policy='core.masters.base',
+        action=MastersActions.RENAME,
+    ).model_dump(by_alias=True),
+)
+async def master_rename(
+    mid: PyObjectId,
+    body: Annotated[MasterRenameSchema, Body()],
+    master_service: Annotated[MasterService, Depends(get_master_service)],
+) -> MasterViewSchema:
+    master_obj_id = await master_service.update(query=mid, data={'title': body.title})
+    return await master_service.get(query=master_obj_id, projection_model=MasterViewSchema)

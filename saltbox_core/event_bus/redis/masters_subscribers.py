@@ -38,10 +38,14 @@ async def auth(
         master = await master_service.get(query=master_obj_id)
     else:
         if master.status is MasterStatus.KEYS_STALE:
-            master.status = MasterStatus.NEW
-            master.salt_conf_pubkey = message.salt_conf_pubkey
-            master.sshfs_pubkey = message.sshfs_pubkey
-            master_obj_id = await master_service.update(query=master.id, data=master.model_dump())
+            master_obj_id = await master_service.update(
+                query=master.id,
+                data={
+                    'status': MasterStatus.NEW,
+                    'salt_conf_pubkey': message.salt_conf_pubkey.model_dump(),
+                    'sshfs_pubkey': message.sshfs_pubkey.model_dump(),
+                },
+            )
             master = await master_service.get(query=master_obj_id)
 
     return CoreAuthResponse(
@@ -56,9 +60,10 @@ async def sync_saltbox_done(
     master_service: MasterService = Context(),  # noqa: B008
 ) -> None:
     master = await master_service.get_by_master_id(message.master)
-    master.last_sync_timestamp = message.time
-    master.last_sync_status = message.status
-    await master_service.update(query=master.id, data=master.model_dump())
+    await master_service.update(
+        query=master.id,
+        data={'last_sync_timestamp': message.time, 'last_sync_status': message.status},
+    )
 
 
 @router.subscriber('burst_test_load')

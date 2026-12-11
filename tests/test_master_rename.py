@@ -1,0 +1,103 @@
+from datetime import UTC, datetime
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from saltbox_bridge_messages import (
+    BridgeAuthRequest,
+    BridgeSyncDoneMessage,
+    MasterStatus,
+    MasterSyncStatus,
+    SshPubKeyModel,
+)
+from saltbox_core.event_bus.redis.masters_subscribers import auth, sync_saltbox_done
+from saltbox_core.masters.repositories.master_repository import MasterRepository
+from saltbox_core.masters.routers.master_route import router
+from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema
+from saltbox_core.masters.services.master_service import MasterService, get_master_service
+
+
+@pytest.fixture
+def master_service(mocked_db):
+    return MasterService(MasterRepository(mocked_db))
+
+
+@pytest.fixture
+def key():
+    return SshPubKeyModel(type_name='ssh-ed25519', public_key='test-key')
+
+
+@pytest.fixture
+def client(master_service):
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_master_service] = lambda: master_service
+    with TestClient(app) as test_client:
+        yield test_client
+
+
+@pytest_asyncio.fixture
+async def master_id(master_service, key):
+    return await master_service.create(
+        MasterCreateSchema(
+            master_id='salt-paris',
+            title='salt-paris',
+            status=MasterStatus.ACCEPTED,
+            salt_conf_pubkey=key,
+            sshfs_pubkey=key,
+        )
+    )
+
+
+@pytest.mark.asyncio
+async def test_rename_updates_title_on_same_controller(client, master_service, master_id):
+    response = client.post(f'/masters/{master_id}/rename', json={'title': '  Парижский офис  '})
+
+    assert response.status_code == 200
+    assert response.json()['title'] == 'Парижский офис'
+    controller = await master_service.get_by_master_id('salt-paris')
+    assert controller.id == master_id
+    assert controller.title == 'Парижский офис'
+    assert controller.status is MasterStatus.ACCEPTED
+
+
+@pytest.mark.parametrize('body', [{'title': '  '}, {'title': 'ab'}, {'title': 'valid', 'master_id': 'other'}])
+def test_rename_rejects_invalid_edits(client, body):
+    response = client.post('/masters/0123456789abcdef01234567/rename', json=body)
+
+    assert response.status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event', ['sync', 'auth'])
+async def test_bridge_update_preserves_title_changed_after_it_reads_master(
+    master_service, master_id, mocker, key, event
+):
+    if event == 'auth':
+        await master_service.update(query=master_id, data={'status': MasterStatus.KEYS_STALE})
+
+    original_get = master_service.get_by_master_id
+
+    async def get_then_rename(master_id):
+        master = await original_get(master_id)
+        await master_service.update(query=master.id, data={'title': 'Paris office'})
+        return master
+
+    mocker.patch.object(master_service, 'get_by_master_id', side_effect=get_then_rename)
+
+    if event == 'sync':
+        message = BridgeSyncDoneMessage(
+            master='salt-paris',
+            status=MasterSyncStatus.SUCCEED,
+            time=datetime(2026, 12, 11, tzinfo=UTC),
+        )
+        await sync_saltbox_done(message, master_service)
+        assert (await original_get('salt-paris')).last_sync_status is MasterSyncStatus.SUCCEED
+    else:
+        message = BridgeAuthRequest(master='salt-paris', salt_conf_pubkey=key, sshfs_pubkey=key)
+        result = await auth(message, master_service)
+        assert result.status is MasterStatus.NEW
+
+    assert (await original_get('salt-paris')).title == 'Paris office'
