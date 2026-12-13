@@ -3,6 +3,7 @@ from typing import Annotated
 from fastapi import APIRouter, Body, Depends
 
 from saltbox_core.event_bus.redis.masters_bus import notify_master_on_repos_update
+from saltbox_core.masters.routers.configuration import router as configuration_router
 from saltbox_core.masters.schemas.master_schemas import (
     MasterListBody,
     MasterModel,
@@ -16,6 +17,7 @@ from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
 
 router = APIRouter(prefix='/masters', tags=['Masters'])
+router.include_router(configuration_router)
 
 
 @router.post(

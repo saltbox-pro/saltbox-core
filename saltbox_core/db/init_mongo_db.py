@@ -1,6 +1,9 @@
 from saltbox_core.jobs.repositories.job_repository import JobRepository
 from saltbox_core.jobs.repositories.job_return_repository import JobReturnRepository
-from saltbox_core.masters.repositories.configuration import ConfigurationHistoryRepository
+from saltbox_core.masters.repositories.configuration import (
+    ConfigurationHistoryRepository,
+    ConfigurationOperationRepository,
+)
 from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
 from saltbox_core.minion_collections.repositories.collection_membership import CollectionMembershipRepository
@@ -35,6 +38,7 @@ async def init_mongo_db() -> None:
         JobReturnRepository(database, rdb),
         MasterRepository(database),
         ConfigurationHistoryRepository(database),
+        ConfigurationOperationRepository(database),
         extra_data_category_repository,
         extra_data_repository,
         MinionRepository(database, extra_data_repository, collection_repository),

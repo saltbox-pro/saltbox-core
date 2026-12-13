@@ -1,12 +1,13 @@
 from typing import Literal
+from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field
 
-from saltbox_bridge_messages.configuration import ControllerConfiguration
+from saltbox_bridge_messages.configuration import ConfigurationValues, ControllerConfiguration
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
 
-ConfigurationError = Literal['unavailable', 'invalid_response', 'read_failed', 'invalid_configuration']
+ConfigurationError = Literal['unavailable', 'invalid_response', 'read_failed', 'invalid_configuration', 'unsupported']
 
 
 class ConfigurationState(BaseModel):
@@ -18,7 +19,16 @@ class ConfigurationState(BaseModel):
     snapshot: ControllerConfiguration | None = None
 
 
+class OperationStatus(BaseModel):
+    operation_id: str
+    result: str
+    action: str
+    actor: str
+    requested_at: Iso8601ZDatetime
+
+
 class MasterConfigurationProjection(IDMixin):
+    configuration_operation: OperationStatus | None = None
     configuration: ConfigurationState | None = None
 
 
@@ -27,3 +37,72 @@ class ConfigurationRevision(IDMixin):
     revision: int
     confirmed_at: Iso8601ZDatetime
     snapshot: ControllerConfiguration
+
+
+type ConfigurationScalar = bool | int | float | str | None
+
+
+class ConfigurationParameter(BaseModel):
+    section: Literal['salt', 'bridge']
+    name: str
+    values: dict[Literal['running', 'saved'], ConfigurationScalar]
+    pending: bool
+    kind: str
+    options: list[str]
+    nullable: bool
+    minimum: float | None
+    maximum: int | None
+
+
+class MasterConfigurationView(BaseModel):
+    editable: bool = False
+    can_rollback: bool = False
+    operation: OperationStatus | None = None
+    revision: int
+    checked_at: Iso8601ZDatetime | None
+    confirmed_at: Iso8601ZDatetime | None
+    error: ConfigurationError | None
+    stale: bool
+    salt_version: str | None
+    bridge_version: str | None
+    parameters: list[ConfigurationParameter]
+
+
+class ConfigurationChange(BaseModel):
+    section: Literal['salt', 'bridge']
+    name: str
+    source: Literal['running', 'saved', 'version']
+    values: dict[Literal['before', 'after'], ConfigurationScalar]
+
+
+class ConfigurationRevisionInfo(BaseModel):
+    revision: int
+    confirmed_at: Iso8601ZDatetime
+    changes: list[ConfigurationChange]
+
+
+class ConfigurationPatch(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    section: Literal['salt', 'bridge']
+    name: str = Field(pattern=r'^[a-z_]+$', max_length=64)
+    value: ConfigurationScalar
+
+
+class ConfigurationUpdate(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    revision: int = Field(ge=1)
+    operation_id: UUID
+    action: Literal['save', 'save_apply', 'apply', 'rollback']
+    changes: list[ConfigurationPatch] = Field(max_length=33)
+
+
+class OperationRecord(IDMixin):
+    controller_id: PyObjectId
+    operation_id: str
+    revision: int
+    action: str
+    actor: str
+    requested_at: Iso8601ZDatetime
+    request_hash: str
+    changes: ConfigurationValues
+    result: str

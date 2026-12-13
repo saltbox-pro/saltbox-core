@@ -6,31 +6,97 @@ from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsync
 
 from saltbox_bridge_messages import CoreEmptyMessage, MasterStatus
 from saltbox_bridge_messages.configuration import BridgeConfigurationResponse, ControllerConfiguration
-from saltbox_core.masters.repositories.configuration import ConfigurationHistoryRepository
+from saltbox_core.masters.repositories.configuration import (
+    ConfigurationHistoryRepository,
+    ConfigurationOperationRepository,
+)
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
 from saltbox_core.masters.schemas.configuration import (
+    ConfigurationChange,
     ConfigurationError,
+    ConfigurationRevisionInfo,
     ConfigurationState,
     MasterConfigurationProjection,
+    MasterConfigurationView,
 )
 from saltbox_core.masters.schemas.master_schemas import (
     MasterCreateSchema,
     MasterModel,
     MasterUpdateSchema,
 )
-from saltbox_sdk.db.mongo.schemas_base import PyObjectId
+from saltbox_core.masters.services.configuration import (
+    compare_snapshots,
+    configuration_view,
+    missing_configuration_channel,
+)
+from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
+from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService
 from saltbox_sdk.utilities.helpers import utc_now
 
 
 class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreateSchema, MasterUpdateSchema]):
+    async def get_configuration(self, master_id: str) -> MasterConfigurationView:
+        master = await self.repo.get({'master_id': master_id}, projection_model=MasterConfigurationProjection)
+        view = configuration_view(master)
+        if view.operation:
+            journal = ConfigurationOperationRepository(self.repo.collection.database)
+            view.can_rollback = await journal.exists(
+                {
+                    'controller_id': master.id,
+                    'action': {'$in': ['save', 'save_apply', 'restore']},
+                    'result': {'$in': ['saved', 'applied']},
+                }
+            )
+        if (master.configuration is None or view.error == 'unavailable') and await missing_configuration_channel(
+            master_id
+        ):
+            view.error = 'unsupported'
+        return view
+
+    async def configuration_history(
+        self, master_id: str, skip: int, limit: int
+    ) -> PaginatedResponse[ConfigurationRevisionInfo]:
+        master = await self.get_by_master_id(master_id)
+        history = ConfigurationHistoryRepository(self.repo.collection.database)
+        query = {'controller_id': master.id}
+        # Include the preceding snapshot for the last visible revision, even across pages.
+        versions = await history.get_list(query, skip=skip, limit=limit + 1, sort={'revision': SortOrder.DESC})
+        items = [
+            ConfigurationRevisionInfo(
+                revision=version.revision,
+                confirmed_at=version.confirmed_at,
+                changes=compare_snapshots(versions[index + 1].snapshot, version.snapshot)
+                if index + 1 < len(versions)
+                else [],
+            )
+            for index, version in enumerate(versions[:limit])
+        ]
+        return PaginatedResponse[ConfigurationRevisionInfo](data=items, total=await history.count(query))
+
+    async def compare_configuration(
+        self, master_id: str, from_revision: int, to_revision: int
+    ) -> list[ConfigurationChange]:
+        master = await self.get_by_master_id(master_id)
+        history = ConfigurationHistoryRepository(self.repo.collection.database)
+        before = await history.get({'controller_id': master.id, 'revision': from_revision})
+        after = await history.get({'controller_id': master.id, 'revision': to_revision})
+        return compare_snapshots(before.snapshot, after.snapshot)
+
+    async def configuration_revision(self, controller_id: PyObjectId, revision: int) -> ControllerConfiguration:
+        history = ConfigurationHistoryRepository(self.repo.collection.database)
+        return (await history.get({'controller_id': controller_id, 'revision': revision})).snapshot
+
     async def refresh_configuration(self, master_id: str) -> None:
         # The notification is only a trigger. Bind the reply to our own addressed request.
         from saltbox_core.event_bus.redis.app import get_faststream_broker
         from saltbox_core.event_bus.redis.masters_bus import send_message_and_wait_response_to_master
+        from saltbox_core.masters.services.configuration_operations import ConfigurationOperations
 
         master = await self.get_accepted_by_master_id(master_id)
+        if await ConfigurationOperations(self).reconcile(master):
+            return
         request_time_us = time_ns() // 1000
         snapshot = None
         error: ConfigurationError | None = None

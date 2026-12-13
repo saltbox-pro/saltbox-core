@@ -1,6 +1,6 @@
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from saltbox_bridge_messages import MasterStatus, MasterSyncStatus, SshPubKeyModel
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, QueryParams, SortParams
@@ -77,10 +77,36 @@ class MasterViewSchema(CreatedModifiedMixin, MasterEditableFieldsMixin, MasterRe
     not_active_minions_count: int = Field(title='Not active minions count', default=0)
 
 
+def _check_master_list_fields(value: object) -> None:
+    # List access is broader than configuration access. Check before both count and find.
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if key.split('.', 1)[0] in {
+                'configuration',
+                'configuration_desired',
+                'configuration_operation',
+                '$expr',
+                '$where',
+                '$jsonSchema',
+            }:
+                msg = 'Unsupported master list field or expression'
+                raise ValueError(msg)
+            _check_master_list_fields(child)
+    elif isinstance(value, list):
+        for child in value:
+            _check_master_list_fields(child)
+
+
 class MasterListBody(SkipLimitParams, QueryParams, SortParams):
     status: MasterStatus | None = Field(title='Status', default=None)
 
     model_config = ConfigDict(extra='ignore')
+
+    @model_validator(mode='after')
+    def check_list_fields(self) -> 'MasterListBody':
+        _check_master_list_fields(self.query)
+        _check_master_list_fields(self.sort)
+        return self
 
 
 # Permissions
