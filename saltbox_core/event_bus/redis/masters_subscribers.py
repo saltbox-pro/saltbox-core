@@ -3,6 +3,7 @@ from faststream.redis import RedisRouter
 
 from saltbox_bridge_messages import (
     BridgeAuthRequest,
+    BridgeMessageBase,
     BridgePillarDataRequest,
     BridgeSyncDoneMessage,
     BridgeTestBurstLoadMessage,
@@ -52,6 +53,18 @@ async def auth(
         master=master.master_id,
         status=master.status,
     )
+
+
+@router.subscriber('configuration_ready')
+async def configuration_ready(
+    message: BridgeMessageBase,
+    master_service: MasterService = Context(),  # noqa: B008
+) -> None:
+    try:
+        await master_service.refresh_configuration(message.master)
+    except ObjectNotFoundException:
+        # A controller can be removed or rejected while a request is in flight.
+        return
 
 
 @router.subscriber('sync_saltbox_done')
