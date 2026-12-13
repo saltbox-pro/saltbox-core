@@ -10,6 +10,7 @@ from saltbox_core.minion_collections.repositories.collection_membership import C
 from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
 from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
+from saltbox_core.monitoring.periods import PeriodRepository
 from saltbox_core.pillars.repository import PillarRepository
 from saltbox_core.task_templates.repositories.source import TemplateSourceRepository
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
@@ -37,6 +38,7 @@ async def init_mongo_db() -> None:
         JobRepository(database),
         JobReturnRepository(database, rdb),
         MasterRepository(database),
+        PeriodRepository(database),
         ConfigurationHistoryRepository(database),
         ConfigurationOperationRepository(database),
         extra_data_category_repository,

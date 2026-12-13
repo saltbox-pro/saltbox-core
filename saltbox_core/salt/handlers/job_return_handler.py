@@ -115,6 +115,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
 
         jid: str = match.group('jid')
         mid: str = match.group('mid')
+        await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
         return_data = data.pop('return')
 
         is_new_return, job_return = await self._update_job_return(
@@ -129,11 +130,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
 
         await self._refresh_broken_pillar(master_id=master_id, mid=mid, return_data=return_data)
 
-        process_return_coro = self._process_return(job_return=job_return, is_new_return=is_new_return)
-        send_presence_coro = self._send_presence(master_id=master_id, mid=mid)
-
-        await process_return_coro
-        await send_presence_coro
+        await self._process_return(job_return=job_return, is_new_return=is_new_return)
 
         raise StopProcessing()
 
@@ -322,11 +319,11 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
             return
 
         await self.minion_service.process_grains(
-            master_id=job_return.salt_master, minion_id=job_return.minion_id, grains=job_return.data
+            master_id=job_return.salt_master,
+            minion_id=job_return.minion_id,
+            grains=job_return.data,
+            record_activity=False,
         )
-
-    async def _send_presence(self, master_id: str, mid: str) -> None:
-        await self.minion_service.process_presence(master_id=master_id, minions=[mid])
 
     def _extract_job_status(self, data: MessageDataType) -> str:
         if data.get(self._STATUS_SUCCESS, False):

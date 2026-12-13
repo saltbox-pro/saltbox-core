@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+from datetime import datetime
 from typing import Annotated, Any, get_args, get_origin, overload
 
 from fastapi import Depends
@@ -27,6 +28,8 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
+from saltbox_core.monitoring.periods import PeriodRepository
+from saltbox_core.monitoring.presence import observe
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
@@ -78,6 +81,9 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             deleted_count = await self.repo.delete_many(query, session=session)
             await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
             await self.repo.delete_task_and_policy_links(minion_ids, session=session)
+            await PeriodRepository(self.repo.collection.database).delete_many(
+                {'kind': 'minion', 'subject_id': {'$in': minion_ids}}, session=session
+            )
 
         for minion in minions:
             await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore
@@ -240,7 +246,21 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
     ) -> list[dict[str, Any]]:
         return await self.repo.get_targeting_masters(query=await self.repo.__prepare_query__(query), sort=sort)
 
-    async def process_presence(self, master_id: str, minions: list[str]) -> None:
+    async def process_presence(
+        self,
+        master_id: str,
+        minions: list[str],
+        *,
+        stamp: datetime | None = None,
+        full: bool = False,
+        lost: list[str] | None = None,
+        response: bool = False,
+    ) -> None:
+        if stamp is not None:
+            await observe(
+                self.repo.collection.database, master_id, stamp, minions, full=full, lost=lost, response=response
+            )
+            return
         await self.bulk_update(
             query={'master': master_id, 'minion_id': {'$in': minions}},
             data={'last_activity': utc_now()},
@@ -280,13 +300,15 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
 
         return created_ids, existing_ids_needing_grains
 
-    async def process_grains(self, master_id: str, minion_id: str, grains: dict[str, Any]) -> None:
+    async def process_grains(
+        self, master_id: str, minion_id: str, grains: dict[str, Any], *, record_activity: bool = True
+    ) -> None:
         try:
             await self.update(
                 query={'master': master_id, 'minion_id': minion_id},
                 data={
                     'grains': GrainsSchema.model_validate(grains).model_dump(by_alias=True),
-                    'last_activity': utc_now(),
+                    **({'last_activity': utc_now()} if record_activity else {}),
                 },
             )
         except ObjectNotFoundException:
@@ -294,7 +316,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
                 'minion_id': minion_id,
                 'master': master_id,
                 'grains': grains,
-                'last_activity': utc_now(),
+                **({'last_activity': utc_now()} if record_activity else {}),
             }
             await self.create(data=MinionCreateSchema.model_validate(minion_obj).model_dump(by_alias=True))
 

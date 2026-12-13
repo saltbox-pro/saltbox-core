@@ -1,5 +1,5 @@
 from time import time_ns
-from typing import Annotated, Any
+from typing import Annotated, Any, override
 
 from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
@@ -29,6 +29,8 @@ from saltbox_core.masters.services.configuration import (
     configuration_view,
     missing_configuration_channel,
 )
+from saltbox_core.monitoring.periods import PeriodRepository
+from saltbox_core.monitoring.presence import pause_observations
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.db.schemas_base import PaginatedResponse
@@ -147,6 +149,13 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             state.error = error
             changed = snapshot is not None and snapshot != state.snapshot
             if snapshot is not None:
+                if changed and state.snapshot is not None:
+                    old = state.snapshot.running.salt
+                    new = snapshot.running.salt
+                    if any(old.get(k) != new.get(k) for k in ('transport', 'presence_events', 'minion_data_cache')):
+                        await pause_observations(
+                            self.repo.collection.database, master.master_id, checked_at, tx.session
+                        )
                 state.confirmed_at = checked_at
                 state.snapshot = snapshot
                 if changed:
@@ -201,9 +210,47 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         *,
         session: MongoAsyncClientSession | None = None,
     ) -> MasterModel:
-        obj_id = await self.update(query=query, data={'status': MasterStatus.REJECTED}, session=session)
+        async def pause(current: MongoAsyncClientSession) -> MasterModel:
+            obj_id = await self.update(
+                query=query,
+                data={
+                    'status': MasterStatus.REJECTED,
+                    'availability': 'unknown',
+                    'availability_checked_at': None,
+                    'ping_due': None,
+                    'ping_started': None,
+                    'ping_token': None,
+                    'ping_failed': None,
+                    'ping_retry': None,
+                },
+                session=current,
+            )
+            master = await self.get(query=obj_id, session=current)
+            now = utc_now()
+            db = self.repo.collection.database
+            await PeriodRepository(db).transition('master', [obj_id], master.master_id, 'unknown', now, current)
+            await pause_observations(db, master.master_id, now, current)
+            return master
 
-        return await self.get(query=obj_id, session=session)
+        if session is not None:
+            return await pause(session)
+        return await transact(lambda tx: pause(tx.session))
+
+    @override
+    async def delete(
+        self, query: dict[str, Any] | PyObjectId, *, session: MongoAsyncClientSession | None = None
+    ) -> int:
+        async def remove(current: MongoAsyncClientSession) -> int:
+            master = await self.get(query=query, session=current)
+            count = await self.repo.delete(query=query, session=current)
+            await PeriodRepository(self.repo.collection.database).delete_many(
+                {'kind': 'master', 'subject_id': master.id}, session=current
+            )
+            return count
+
+        if session is not None:
+            return await remove(session)
+        return await transact(lambda tx: remove(tx.session))
 
     async def get_accepted_list(
         self,

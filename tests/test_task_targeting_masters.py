@@ -22,7 +22,29 @@ GROUP_LOOKUP_PROJECT = [
             'minions_count': {'$sum': 1},
             'never_active_minions_count': {'$sum': {'$cond': [NEVER_ACTIVE, 1, 0]}},
             'not_active_minions_count': {
-                '$sum': {'$cond': [{'$or': [NEVER_ACTIVE, {'$lt': ['$last_activity', ACTIVE_DT]}]}, 1, 0]}
+                '$sum': {
+                    '$cond': [
+                        {
+                            '$cond': [
+                                {'$eq': [{'$ifNull': ['$presence_status', None]}, None]},
+                                {'$or': [NEVER_ACTIVE, {'$lt': ['$last_activity', ACTIVE_DT]}]},
+                                {
+                                    '$or': [
+                                        {'$ne': ['$presence_status', 'online']},
+                                        {
+                                            '$and': [
+                                                {'$ne': [{'$ifNull': ['$presence_expires', None]}, None]},
+                                                {'$lte': ['$presence_expires', ACTIVE_DT]},
+                                            ]
+                                        },
+                                    ]
+                                },
+                            ]
+                        },
+                        1,
+                        0,
+                    ]
+                }
             },
         }
     },
@@ -55,6 +77,7 @@ def minion_repo(mocked_db):
 @pytest.fixture
 def minion_service(minion_repo, mocker):
     mocker.patch('saltbox_core.minion_collections.utils.activity_filter.get_minion_active_dt', return_value=ACTIVE_DT)
+    mocker.patch('saltbox_core.minion_collections.utils.activity_filter.utc_now', return_value=ACTIVE_DT)
     mocker.patch.object(minion_repo, 'aggregate', mocker.AsyncMock(return_value=[]))
 
     return MinionService(minion_repo)

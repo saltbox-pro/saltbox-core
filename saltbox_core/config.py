@@ -129,6 +129,8 @@ class Settings(BaseSettings):
     taskiq_retry_use_delay_exponent: bool = Field(default=False, description='TaskIQ retry use delay exponent')
     taskiq_retry_max_delay_exponent: float = Field(default=60, description='TaskIQ retry max delay exponent')
 
+    master_ping_interval: int = Field(default=60, gt=0, description='Seconds between controller availability checks')
+
     # MINIONS
     minion_inactive_period: int = Field(
         ge=0,

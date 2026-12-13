@@ -69,7 +69,7 @@ async def test_is_not_active_false(minion_repo, minions):
 async def test_is_not_active_uses_inactive_period(minion_repo):
     query = await minion_repo.__prepare_query__({'is_not_active': False})
 
-    active_dt = query['last_activity']['$gte']
+    active_dt = query['$or'][1]['last_activity']['$gte']
     assert isinstance(active_dt, datetime)
     assert utc_now() - active_dt >= timedelta(seconds=SETTINGS.minion_inactive_period)
 
@@ -100,7 +100,7 @@ async def test_is_not_active_aggregation_uses_backend_time(minion_repo):
     pipeline = await minion_repo.prepare_pipeline({'is_not_active': 1}, {})
 
     is_not_active = pipeline[0]['$addFields']['is_not_active']
-    active_dt = is_not_active['$or'][1]['$lt'][1]
+    active_dt = is_not_active['$cond'][1]['$or'][1]['$lt'][1]
     assert isinstance(active_dt, datetime)
     assert utc_now() - active_dt >= timedelta(seconds=SETTINGS.minion_inactive_period)
 
@@ -162,3 +162,15 @@ async def test_filter_schema(mocker):
 )
 def test_migration_rewrites_legacy_extra_keys(query, expected):
     assert migration.rewrite_query(query, {('static', 'cat')}) == expected
+
+
+async def test_expired_signal_is_not_active_before_sweep(minion_repo):
+    now = utc_now()
+    minion_repo.collection.collection.insert_many([
+        {'minion_id': 'expired', 'presence_status': 'online', 'presence_expires': now - timedelta(seconds=5)},
+        {'minion_id': 'tcp', 'presence_status': 'online', 'presence_expires': None},
+        {'minion_id': 'zmq', 'presence_status': 'online', 'presence_expires': now + timedelta(seconds=120)},
+        {'minion_id': 'lost', 'presence_status': 'offline', 'last_activity': now},
+    ])
+    assert await find_minion_ids(minion_repo, {'is_not_active': False}) == ['tcp', 'zmq']
+    assert await find_minion_ids(minion_repo, {'is_not_active': True}) == ['expired', 'lost']

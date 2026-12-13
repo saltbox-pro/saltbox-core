@@ -1,11 +1,14 @@
 from enum import StrEnum
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from saltbox_bridge_messages import MasterStatus, MasterSyncStatus, SshPubKeyModel
+from saltbox_core.monitoring.controllers import missed_at
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime
+from saltbox_sdk.utilities.helpers import utc_now
 
 
 def validate_ssh_pubkey_token(value: str) -> str:
@@ -72,9 +75,21 @@ class MasterRenameSchema(BaseModel):
 
 
 class MasterViewSchema(CreatedModifiedMixin, MasterEditableFieldsMixin, MasterReadOnlyFieldsMixin, IDMixin, BaseModel):
+    availability: Literal['available', 'unavailable', 'unknown'] = 'unknown'
+    availability_checked_at: TimezoneAwareDatetime | None = None
+    ping_started: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
+    ping_due: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
+    ping_retry: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
     minions_count: int = Field(title='Minions count', default=0)
     never_active_minions_count: int = Field(title='Never active minions count', default=0)
     not_active_minions_count: int = Field(title='Not active minions count', default=0)
+
+    @model_validator(mode='before')
+    @classmethod
+    def check_schedule(cls, data: Any) -> Any:
+        if isinstance(data, dict) and missed_at(data, utc_now()):
+            return {**data, 'availability': 'unknown'}
+        return data
 
 
 def _check_master_list_fields(value: object) -> None:

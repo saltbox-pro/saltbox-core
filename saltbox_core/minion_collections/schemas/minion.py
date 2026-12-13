@@ -1,12 +1,14 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
+from saltbox_core.monitoring.periods import utc
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime
+from saltbox_sdk.utilities.helpers import utc_now
 
 
 class GrainsSchema(BaseModel):
@@ -149,8 +151,18 @@ class MinionAggregatedFieldsMixin(BaseModel):
 
 
 class MinionActivityFieldsMixin(BaseModel):
+    presence_status: Literal['online', 'offline', 'unknown'] = 'unknown'
+    presence_expires: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
     is_never_active: bool = Field(title='Never active', default=False)
     is_not_active: bool = Field(title='Not active', default=False)
+
+    @model_validator(mode='before')
+    @classmethod
+    def check_observation(cls, data: Any) -> Any:
+        if isinstance(data, dict) and isinstance(data.get('presence_expires'), datetime):
+            if utc(data['presence_expires']) <= utc_now():
+                return {**data, 'presence_status': 'unknown', 'is_not_active': True}
+        return data
 
 
 class MinionReadonlyFieldsMixin(BaseModel):

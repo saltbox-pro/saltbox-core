@@ -30,6 +30,7 @@ def tiq_tasks(mocker):
 
 @pytest.fixture
 def minion_service(mocked_db, tiq_tasks):
+    mocked_db['minions'].database = mocked_db
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
 
@@ -87,7 +88,10 @@ async def test_minion_delete(minion_service, collection_service, tiq_tasks, mock
     other_id = await _create_minion(minion_service, 'm2')
     _add_refs(mocked_db, minion_id, other_id)
 
+    periods = mocked_db['availability_periods'].collection
+    periods.insert_many([{'kind': 'minion', 'subject_id': oid} for oid in [minion_id, other_id]])
     response = await minion_delete('root', minion_id, minion_service, collection_service)
+    assert [row['subject_id'] for row in periods.find()] == [other_id]
 
     assert response.status_code == status.HTTP_204_NO_CONTENT
     assert await _minion_ids(minion_service) == {'m2'}

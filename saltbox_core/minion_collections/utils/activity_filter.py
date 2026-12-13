@@ -19,7 +19,24 @@ def get_never_active_condition() -> dict[str, Any]:
 
 
 def get_not_active_condition() -> dict[str, Any]:
-    return {'$or': [get_never_active_condition(), {'$lt': ['$last_activity', get_minion_active_dt()]}]}
+    legacy = {'$or': [get_never_active_condition(), {'$lt': ['$last_activity', get_minion_active_dt()]}]}
+    return {
+        '$cond': [
+            {'$eq': [{'$ifNull': ['$presence_status', None]}, None]},
+            legacy,
+            {
+                '$or': [
+                    {'$ne': ['$presence_status', 'online']},
+                    {
+                        '$and': [
+                            {'$ne': [{'$ifNull': ['$presence_expires', None]}, None]},
+                            {'$lte': ['$presence_expires', utc_now().replace(microsecond=0)]},
+                        ]
+                    },
+                ]
+            },
+        ]
+    }
 
 
 def parse_bool_filter(field_name: str, value: Any) -> bool:

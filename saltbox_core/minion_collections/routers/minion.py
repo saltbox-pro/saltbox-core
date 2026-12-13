@@ -22,6 +22,7 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
+from saltbox_core.monitoring.periods import History, PeriodRepository, Window, history_window
 from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
 from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
@@ -170,6 +171,27 @@ async def minion_retrieve(
     minion = MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
     return minion
+
+
+@router.get(
+    '/{mid}/activity-periods',
+    operation_id='minion_activity_periods',
+    openapi_extra=GatewayEndpointConfig(policy='core.minions.read', action=MinionsActions.READ).model_dump(
+        by_alias=True
+    ),
+)
+async def minion_activity_periods(
+    collection_slug: str,
+    mid: PyObjectId,
+    window: Annotated[Window, Depends(history_window)],
+    minion_service: Annotated[MinionService, Depends(get_minion_service)],
+    collection_service: Annotated[CollectionService, Depends(get_collection_service)],
+) -> History:
+    collection = await collection_service.get_by_slug(collection_slug)
+    await minion_service.get_in_collection(mid, collection, projection_model=EmptyModel)
+    db = minion_service.repo.collection.database
+    row = await db.minions.find_one({'_id': mid}, {'presence_expires': 1})
+    return await PeriodRepository(db).history('minion', mid, window, (row or {}).get('presence_expires'))
 
 
 @router.get(
