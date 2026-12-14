@@ -26,7 +26,7 @@ dependencies = [
     # Dependencies from Salt.Box Team server.
     # - Prefer tag or commit hash over branch to specify version.
     # - Prefer long hash over short hash for pip efficiency.
-    "saltbox-sdk @ git+https://dev.saltbox.pro/saltbox/saltbox-sdk/@8d172fe65de0f6f235d23e9ba567092fddcab7a8",
+    "saltbox-sdk @ git+https://dev.saltbox.pro/saltbox/saltbox-sdk/@c6531a09030f90dd06e9b3376e6cf0178295fc65",
     "taskiq~=0.12.4",
     "taskiq-aio-pika~=0.6.0",
     "taskiq-fastapi~=0.4.0",
@@ -263,6 +263,7 @@ version = { attr = "saltbox_core.__version__" }
 fallback_version = "0.0.0"
 
 [tool.ty.environment]
+python = ".venv"
 python-version = "3.12"
 extra-paths = ["../saltbox-bridge-messages/", "../saltbox-sdk/"]
 

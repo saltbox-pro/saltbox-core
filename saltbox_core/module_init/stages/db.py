@@ -23,5 +23,5 @@ async def run_migrations() -> None:
 async def run_stage() -> None:
     logger.info('Initializing DB...')
 
-    await init_mongo_db()
     await run_migrations()
+    await init_mongo_db()

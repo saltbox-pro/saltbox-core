@@ -8,9 +8,12 @@ from saltbox_core.minion_collections.repositories.extra_data_category import Ext
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
 from saltbox_core.pillars.repository import PillarRepository
 from saltbox_core.task_templates.repositories.source import TemplateSourceRepository
-from saltbox_core.tasks.repositories.task import TaskRepository
-from saltbox_core.tasks.repositories.tasks_minion import TaskMinionRepository
-from saltbox_core.tasks.repositories.tasks_status import TaskStatusRepository
+from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
+from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
+from saltbox_core.tasks.repositories.policy.status import PolicyStatusRepository
+from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
+from saltbox_core.tasks.repositories.task.status import TaskStatusRepository
+from saltbox_core.tasks.repositories.task.task import TaskRepository
 from saltbox_sdk.db.mongo.config import get_mongo_db
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
 from saltbox_sdk.db.redis.config import get_redis_now
@@ -38,6 +41,9 @@ async def init_mongo_db() -> None:
         TaskRepository(database),
         TaskMinionRepository(database),
         TaskStatusRepository(database),
+        PolicyRepository(database),
+        PolicyMinionRepository(database),
+        PolicyStatusRepository(database),
         PillarRepository(database),
         TemplateSourceRepository(database),
     ]

@@ -22,8 +22,9 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
-from saltbox_core.tasks.schemas.tasks_minion import MinionPolicyGroupSchema
-from saltbox_core.tasks.services.tasks_minion import TaskMinionService, get_task_minion_service
+from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
+from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
+from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
@@ -181,9 +182,9 @@ async def minion_retrieve(
 )
 async def minion_policies_list(
     mid: PyObjectId,
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
+    policy_minion_service: Annotated[PolicyMinionService, Depends(get_policy_minion_service)],
 ) -> list[MinionPolicyGroupSchema]:
-    return await task_minion_service.get_policy_groups_for_minion(minion_inner_id=mid)
+    return await policy_minion_service.get_policy_groups_for_minion(minion_inner_id=mid)
 
 
 @router.get(
@@ -248,6 +249,7 @@ async def minion_merge(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
     task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
+    policy_minion_service: Annotated[PolicyMinionService, Depends(get_policy_minion_service)],
 ) -> MinionDetailSchema:
     collection = await collection_service.get_by_slug(body.collection_slug)
 
@@ -261,6 +263,7 @@ async def minion_merge(
             session=session,
         )
         await task_minion_service.delete_by_minion_ids([body.source_id], session=session)
+        await policy_minion_service.delete_by_minion_ids([body.source_id], session=session)
 
     minion = await minion_service.get(query=body.target_id)
 
@@ -281,7 +284,6 @@ async def minion_delete(
     mid: PyObjectId,
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
 ) -> Response:
     collection = await collection_service.get_by_slug(collection_slug)
 
@@ -291,7 +293,6 @@ async def minion_delete(
         raise HTTPException(status_code=404, detail='Minion not found') from None
 
     await minion_service.delete_by_ids([mid])
-    await task_minion_service.delete_by_minion_ids([mid])
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -310,7 +311,6 @@ async def minion_bulk_delete(
     user: Annotated[UserShort, Depends(get_current_user)],
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
 ) -> Response:
     minion_ids: list[PyObjectId] = []
     collection = await collection_service.get_by_slug(body.collection_slug)
@@ -323,7 +323,6 @@ async def minion_bulk_delete(
         minion_ids.append(minion.id)
 
     deleted_count = await minion_service.delete_by_ids(minion_ids)
-    await task_minion_service.delete_by_minion_ids(minion_ids)
 
     logger.debug(
         f'Deleted {deleted_count} minions from "{body.collection_slug}" collection '

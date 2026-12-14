@@ -24,7 +24,6 @@ from saltbox_core.task_templates.schemas.source import (
 )
 from saltbox_core.task_templates.services.sshfs_file import SshfsFileService, get_sshfs_file_service
 from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
-from saltbox_core.tasks.services.task import TaskService, get_task_service
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
@@ -46,12 +45,10 @@ class TemplateSourceService(
         repo: TemplateSourceRepository,
         template_service: TaskTemplateService,
         file_service: SshfsFileService,
-        task_service: TaskService,
     ) -> None:
         super().__init__(repo)
         self._template_service = template_service
         self._file_service = file_service
-        self._task_service = task_service
 
     @override
     async def update(
@@ -219,8 +216,5 @@ def get_tpl_source_service(
     repo: Annotated[TemplateSourceRepository, Depends(get_template_source_repository)],
     template_service: Annotated[TaskTemplateService, Depends(get_task_tpl_service)],
     file_service: Annotated[SshfsFileService, Depends(get_sshfs_file_service)],
-    task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TemplateSourceService:
-    return TemplateSourceService(
-        repo=repo, template_service=template_service, file_service=file_service, task_service=task_service
-    )
+    return TemplateSourceService(repo=repo, template_service=template_service, file_service=file_service)

@@ -1,65 +1,80 @@
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Annotated, Any, TypeVar
+from typing import Any, ClassVar
 
-from fastapi import Depends
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
 from pydantic import BaseModel
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
 from redis.asyncio import Redis
 
 from saltbox_core.config import SETTINGS, logger
-from saltbox_core.db.tiq_tasks import send_notify_by_mongo_service
 from saltbox_core.jobs.schemas.job_schemas import JobStatus
-from saltbox_core.jobs.services.job_services import JobService, get_job_service
+from saltbox_core.jobs.services.job_services import JobService
 from saltbox_core.minion_collections.schemas.collection import CollectionModel
-from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
-from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
-from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
+from saltbox_core.minion_collections.services.collection import CollectionService
+from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.pillars.schemas import PillarTgtType
+from saltbox_core.pillars.services.pillar import PillarService
 from saltbox_core.task_templates.schemas.template import TaskTemplateModel
-from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
-from saltbox_core.tasks.policy_ordering import PolicyOrderingItem, order_ids_by_requirements
-from saltbox_core.tasks.repositories.task import TaskRepository, get_task_repository
-from saltbox_core.tasks.schemas.task import (
-    TaskCreateInputSchema,
-    TaskCreateSchema,
-    TaskModel,
-    TaskPolicyForCollectionSchema,
-    TaskRequirement,
-    TaskShortForUpdateSchema,
-    TaskStatusOnlySchema,
+from saltbox_core.task_templates.services.template import TaskTemplateService
+from saltbox_core.tasks.repositories.base.base_task import BaseTaskRepository
+from saltbox_core.tasks.schemas.base.base_task import (
+    BaseTaskCreateInputSchema,
+    BaseTaskCreateSchema,
+    BaseTaskModel,
+    BaseTaskStatusOnlySchema,
+    BaseTaskUpdateSchema,
+    RestartFailedBody,
     TaskTargetingMastersBody,
     TaskTargetingMasterSchema,
     TaskTargetingSchema,
     TaskTargetMinion,
-    TaskType,
-    TaskUpdateSchema,
-    TaskWithTargetCollectionIdOnlySchema,
 )
-from saltbox_core.tasks.schemas.tasks_minion import TaskMinionCreateSchema, TaskMinionInnerIdOnly, TaskMinionStatus
-from saltbox_core.tasks.schemas.tasks_status import TaskRunReason, TaskStatus, TaskStatusCreateSchema, TaskStopReason
-from saltbox_core.tasks.services.tasks_minion import TaskMinionService, get_task_minion_service
-from saltbox_core.tasks.services.tasks_status import TaskStatusService, get_task_status_service
+from saltbox_core.tasks.schemas.base.minion import BaseMinionCreateSchema, TaskMinionInnerIdOnly
+from saltbox_core.tasks.schemas.base.status import (
+    BaseTaskStatusCode,
+    BaseTaskStatusCreateSchema,
+    TaskRunReason,
+    TaskStopReason,
+)
+from saltbox_core.tasks.services.base.minion import BaseMinionService
+from saltbox_core.tasks.services.base.status import BaseTaskStatusService
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
-from saltbox_sdk.db.redis.config import get_redis
 from saltbox_sdk.exceptions import ObjectNotFoundException, SaltBoxValidationException
 from saltbox_sdk.serivces.mongo_base_with_notify_service import MongoBaseWithNotifyService
 
-ProjectionModel = TypeVar('ProjectionModel', bound=BaseModel)
 
+class BaseTaskService[
+    RepositoryT: BaseTaskRepository,
+    ModelT: BaseTaskModel,
+    InputT: BaseTaskCreateInputSchema,
+    UpdateT: BaseTaskUpdateSchema,
+    ShortT: BaseTaskStatusOnlySchema,
+](MongoBaseWithNotifyService[RepositoryT, ModelT, InputT, UpdateT]):
+    object_channel: ClassVar[str]
+    input_schema: type[InputT]
+    create_schema: ClassVar[type[BaseTaskCreateSchema]]
+    short_schema: type[ShortT]
+    minion_create_schema: ClassVar[type[BaseMinionCreateSchema]]
+    status_create_schema: ClassVar[type[BaseTaskStatusCreateSchema]]
 
-class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCreateInputSchema, TaskUpdateSchema]):
-    repository_class = TaskRepository
+    @property
+    def status_code_type(self) -> type[BaseTaskStatusCode]:
+        return self.repo.status_code_type
+
+    @property
+    def pillar_tgt_type(self) -> PillarTgtType:
+        return self.repo.Meta.pillar_tgt_type
 
     def __init__(
         self,
-        repo: TaskRepository,
+        repo: RepositoryT,
         rdb: Redis,
-        task_status_service: TaskStatusService,
+        task_status_service: BaseTaskStatusService,
         task_template_service: TaskTemplateService,
-        task_minion_service: TaskMinionService,
+        task_minion_service: BaseMinionService,
         collections_service: CollectionService,
         minion_service: MinionService,
         job_service: JobService,
@@ -78,24 +93,26 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
 
     @property
     def notify_taskiq_task(self) -> Callable:
+        from saltbox_core.db.tiq_tasks import send_notify_by_mongo_service
+
         return send_notify_by_mongo_service
 
     @property
     def service_name(self) -> str:
-        return 'task_service'
+        return f'{self.object_channel}_service'
 
-    def _get_notify_channel(self, obj: TaskModel | ProjectionModel, action: str) -> str | None:
+    def _get_notify_channel(self, obj: BaseModel, action: str) -> str | None:
         if not hasattr(obj, 'id'):
             return None
 
         return {
-            'create': f'task:{obj.id}:create',
-            'update': f'task:{obj.id}:update',
-            'delete': f'task:{obj.id}:delete',
+            'create': f'{self.object_channel}:{obj.id}:create',
+            'update': f'{self.object_channel}:{obj.id}:update',
+            'delete': f'{self.object_channel}:{obj.id}:delete',
         }.get(action)
 
     async def __parse_salt_fun_params(
-        self, data: TaskCreateInputSchema, task_template: TaskTemplateModel | None = None
+        self, data: InputT, task_template: TaskTemplateModel | None = None
     ) -> tuple[str, list | None, dict | None]:
         task_data: dict = {}
         if data.data and data.data.args:
@@ -147,7 +164,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         msg = 'Collection must be provided'
         raise SaltBoxValidationException(msg)
 
-    async def __parse_input_create_schema(self, data: TaskCreateInputSchema) -> tuple[TaskCreateSchema, dict[str, Any]]:
+    async def __parse_input_create_schema(self, data: InputT) -> tuple[BaseTaskCreateSchema, dict[str, Any]]:
         collection = await self.__get_target_collection(data)
 
         task_template: TaskTemplateModel | None = None
@@ -172,12 +189,12 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         else:
             pillars = {}
 
-        return TaskCreateSchema.model_validate(
+        return self.create_schema.model_validate(
             {
-                'task_type': data.task_type,
+                **data.model_dump(
+                    include=self.create_schema.model_fields.keys() - BaseTaskCreateSchema.model_fields.keys()
+                ),
                 'description': data.description,
-                'weight': data.weight,
-                'requirements': data.requirements,
                 'task_template_id': data.task_template_id,
                 'fun': fun,
                 'arg': task_arg,
@@ -199,46 +216,13 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
             }
         ), pillars
 
-    async def __validate_requirements(
-        self,
-        target_collection_ids: set[PyObjectId],
-        requirements: list[TaskRequirement],
-        *,
-        exclude_task_ids: set[PyObjectId] | None = None,
-        session: MongoAsyncClientSession | None = None,
+    async def _validate_create(self, data: InputT, collection_id: PyObjectId, session: MongoAsyncClientSession) -> None:
+        pass
+
+    async def _validate_update(
+        self, tasks: list[ShortT], data: dict[str, Any], session: MongoAsyncClientSession | None
     ) -> None:
-        if not requirements:
-            return
-
-        requirement_task_ids = [requirement.task_id for requirement in requirements]
-
-        if exclude_task_ids and not exclude_task_ids.isdisjoint(requirement_task_ids):
-            msg = 'A policy cannot list itself as a requirement'
-            raise SaltBoxValidationException(msg)
-
-        referenced_tasks = await self.get_list(
-            query={'_id': {'$in': requirement_task_ids}},
-            session=session,
-            projection_model=TaskWithTargetCollectionIdOnlySchema,
-        )
-        referenced_by_id = {task.id: task for task in referenced_tasks}
-
-        missing_ids = [task_id for task_id in requirement_task_ids if task_id not in referenced_by_id]
-        if missing_ids:
-            msg = f'Requirement task(s) not found: {", ".join(str(task_id) for task_id in missing_ids)}'
-            raise SaltBoxValidationException(msg)
-
-        wrong_collection_ids = [
-            str(task_id)
-            for task_id in requirement_task_ids
-            if target_collection_ids != {referenced_by_id[task_id].target_collection_id}
-        ]
-        if wrong_collection_ids:
-            msg = (
-                'Requirement task(s) must belong to the same collection as the policy: '
-                f'{", ".join(wrong_collection_ids)}'
-            )
-            raise SaltBoxValidationException(msg)
+        pass
 
     @staticmethod
     def __build_targeting_queries(
@@ -294,7 +278,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         )
 
         minions_in_task = await self.task_minion_service.get_list(
-            query={'task_id': task_id},
+            query={'obj_id': task_id},
             session=session,
             projection_model=TaskMinionInnerIdOnly,
         )
@@ -332,7 +316,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
 
         created_minions_ids = await self.task_minion_service.bulk_create(
             data=[
-                TaskMinionCreateSchema.model_validate({'task_id': task_id, 'minion_inner_id': minion_id})
+                self.minion_create_schema.model_validate({'obj_id': task_id, 'minion_inner_id': minion_id})
                 for minion_id in minion_ids
             ],
             session=session,
@@ -347,14 +331,14 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
 
     async def create(
         self,
-        data: TaskCreateInputSchema | dict[str, Any],
+        data: InputT | dict[str, Any],
         *,
         session: MongoAsyncClientSession | None = None,
         notify: bool = True,
     ) -> PyObjectId:
         self._check_notify_session(session=session, notify=notify)
         if isinstance(data, dict):
-            validated_data = TaskCreateInputSchema.model_validate(data)
+            validated_data = self.input_schema.model_validate(data)
         else:
             validated_data = data
 
@@ -363,11 +347,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
                 save_pillars_as_default = validated_data.save_pillars_as_default
                 logger.debug(f'Save as default: {save_pillars_as_default}')
                 creation_data, pillars = await self.__parse_input_create_schema(data=validated_data)
-                await self.__validate_requirements(
-                    target_collection_ids={creation_data.target_collection_id},
-                    requirements=creation_data.requirements,
-                    session=s,
-                )
+                await self._validate_create(validated_data, creation_data.target_collection_id, s)
 
                 task_id = await self.repo.create(data=creation_data, session=s)
                 task = await self.get(query=task_id, session=s)
@@ -378,9 +358,9 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
                     secret_pillar_names = tpl.secret_pillars
 
                 if self.pillar_service and pillars:
-                    logger.debug(f'Creating pillars for task {task.id}')
-                    await self.pillar_service.create_for_task(
-                        task_id=task.id,
+                    await self.pillar_service.create_for_target(
+                        tgt_type=self.pillar_tgt_type,
+                        tgt_id=task.id,
                         task_template_id=task.task_template_id,
                         pillars=pillars,
                         secret_pillar_names=secret_pillar_names,
@@ -395,7 +375,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
                 raise
 
         await self.task_status_service.create(
-            data=TaskStatusCreateSchema.model_validate({'task_id': task.id, 'type': TaskStatus.created}),
+            data=self.status_create_schema.model_validate({'obj_id': task.id, 'type': self.status_code_type.created}),
             session=session,
         )
 
@@ -416,7 +396,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
     async def update(
         self,
         query: dict[str, Any] | PyObjectId,
-        data: TaskUpdateSchema | dict[str, Any],
+        data: UpdateT | dict[str, Any],
         exclude_unset: bool = True,
         *,
         operator: MongoUpdateOperator = MongoUpdateOperator.set,
@@ -437,7 +417,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
     async def bulk_update(
         self,
         query: dict[str, Any] | PyObjectId,
-        data: TaskUpdateSchema | dict[str, Any],
+        data: UpdateT | dict[str, Any],
         exclude_unset: bool = True,
         *,
         operator: MongoUpdateOperator = MongoUpdateOperator.set,
@@ -457,7 +437,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
     async def __update_tasks(
         self,
         query: dict[str, Any] | PyObjectId,
-        data: TaskUpdateSchema | dict[str, Any],
+        data: UpdateT | dict[str, Any],
         exclude_unset: bool,
         *,
         bulk: bool,
@@ -466,7 +446,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         notify: bool,
     ) -> list[PyObjectId]:
         self._check_notify_session(session=session, notify=notify)
-        if isinstance(data, TaskUpdateSchema):
+        if not isinstance(data, dict):
             update_data = data.model_dump(exclude={'id'}, exclude_unset=exclude_unset)
             provided_fields = data.model_fields_set
             new_status = data.status
@@ -481,28 +461,18 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         async with transaction as s:
             if bulk:
                 task_query = {'_id': query} if isinstance(query, PyObjectId) else query
-                tasks = await self.get_list(query=task_query, session=s, projection_model=TaskShortForUpdateSchema)
+                tasks = await self.get_list(query=task_query, session=s, projection_model=self.short_schema)
             else:
-                tasks = [await self.get(query=query, session=s, projection_model=TaskShortForUpdateSchema)]
+                tasks = [await self.get(query=query, session=s, projection_model=self.short_schema)]
 
             if not tasks:
                 return []
 
             task_ids = [task.id for task in tasks]
-            if 'requirements' in provided_fields:
-                requirements = [
-                    item if isinstance(item, TaskRequirement) else TaskRequirement.model_validate(item)
-                    for item in update_data['requirements']
-                ]
-                await self.__validate_requirements(
-                    target_collection_ids={task.target_collection_id for task in tasks},
-                    requirements=requirements,
-                    exclude_task_ids=set(task_ids),
-                    session=s,
-                )
+            await self._validate_update(tasks, update_data, s)
 
             status_changes = [
-                TaskStatusCreateSchema(task_id=task.id, type=new_status, data=status_data)
+                self.status_create_schema.model_validate({'obj_id': task.id, 'type': new_status, 'data': status_data})
                 for task in tasks
                 if new_status and task.status.type != new_status
             ]
@@ -533,7 +503,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
     ) -> list[EmptyModel]:
         return await self.job_service.get_list(
             query={
-                'source.type': 'task',
+                'source.type': self.object_channel,
                 'source.id': {'$in': [str(task_id) for task_id in task_ids]},
                 'status': {'$nin': [JobStatus.finished, JobStatus.launch_error]},
             },
@@ -544,11 +514,14 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         )
 
     async def run(self, query: dict[str, Any] | PyObjectId, force: bool = False) -> None:
-        task = await self.get(query=query, projection_model=TaskStatusOnlySchema)
+        task = await self.get(query=query, projection_model=self.short_schema)
 
-        if (task.status and task.status.type in [TaskStatus.created, TaskStatus.stopped]) or force:
+        if (
+            task.status and task.status.type in [self.status_code_type.created, self.status_code_type.stopped]
+        ) or force:
             await self.update(
-                query=task.id, data={'status': TaskStatus.running, 'status_data': {'reason': TaskRunReason.started}}
+                query=task.id,
+                data={'status': self.status_code_type.running, 'status_data': {'reason': TaskRunReason.started}},
             )
 
     async def stop(
@@ -556,7 +529,7 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         query: dict[str, Any] | list[PyObjectId] | PyObjectId,
         reason: TaskStopReason = TaskStopReason.user,
         session: MongoAsyncClientSession | None = None,
-    ) -> None:
+    ) -> list[PyObjectId]:
         task_query: dict[str, Any]
         if isinstance(query, list):
             task_query = {'_id': {'$in': query}}
@@ -565,77 +538,62 @@ class TaskService(MongoBaseWithNotifyService[TaskRepository, TaskModel, TaskCrea
         else:
             task_query = query
 
-        active_task_query = {
-            '$and': [task_query, {'status.type': {'$in': [TaskStatus.running, TaskStatus.wait_minions]}}]
-        }
+        codes = self.status_code_type
+        stoppable_codes = [code for code in codes.get_active_codes() if code != codes.stopping]
+        active_task_query = {'$and': [task_query, {'status.type': {'$in': stoppable_codes}}]}
 
         async with get_mongo_session_with_transaction(session) as s:
             tasks = await self.get_list(query=active_task_query, session=s, projection_model=EmptyModel)
             if not tasks:
-                return
+                return []
 
             task_ids = [task.id for task in tasks]
             job_ids = [job.id for job in await self.__get_active_task_jobs(task_ids, session=s)]
 
             await self.job_service.stop_job(job_ids, session=s)
             await self.task_minion_service.bulk_update(
-                query={'task_id': {'$in': task_ids}, 'status': TaskMinionStatus.busy},
-                data={'status': TaskMinionStatus.pending},
+                query={'obj_id': {'$in': task_ids}, 'status': self.task_minion_service.status_code_type.busy},
+                data={'status': self.task_minion_service.status_code_type.pending},
                 session=s,
             )
             await self.bulk_update(
                 query={'_id': {'$in': task_ids}},
-                data={'status': TaskStatus.stopping, 'status_data': {'reason': reason}},
+                data={'status': self.status_code_type.stopping, 'status_data': {'reason': reason}},
                 session=s,
             )
+        return task_ids
 
-    async def get_policies_for_collection(
-        self, target_collection_id: PyObjectId
-    ) -> list[TaskPolicyForCollectionSchema]:
-        policies = await self.get_list(
-            query={'task_type': TaskType.policy, 'target_collection_id': target_collection_id},
-            projection_model=TaskPolicyForCollectionSchema,
-        )
+    async def restart_failed(self, obj_id: PyObjectId, body: RestartFailedBody) -> None:
+        async with get_mongo_session_with_transaction() as session:
+            obj = await self.get(query=obj_id, projection_model=self.short_schema, session=session)
+            if not obj.status or obj.status.type == self.status_code_type.stopping:
+                return
 
-        by_task_id = {policy.id: policy for policy in policies}
-        ordering_items = [
-            PolicyOrderingItem(id=policy.id, weight=policy.weight, requirements=policy.requirements)
-            for policy in policies
-        ]
+            codes = self.task_minion_service.status_code_type
+            query: dict[str, Any] = {'obj_id': obj_id, 'status': codes.failed}
+            if body.minions_by_tgt:
+                query['$or'] = [
+                    {'minion_id': target.minion_id, 'master': target.salt_master} for target in body.minions_by_tgt
+                ]
+            if body.minions_by_ids:
+                query['minion_inner_id'] = {'$in': body.minions_by_ids}
 
-        return [by_task_id[task_id] for task_id in order_ids_by_requirements(ordering_items)]
+            await self.task_minion_service.bulk_update(
+                query=query, data={'status': codes.pending, 'check_unactive_last_job_dt': None}, session=session
+            )
+            await self.update(
+                query=obj_id,
+                data={'status': self.status_code_type.running, 'status_data': {'reason': TaskRunReason.resumed}},
+                session=session,
+            )
 
-    async def get_task_statuses(self, task_ids: list[PyObjectId]) -> dict[PyObjectId, TaskStatus]:
+    async def get_task_statuses(self, task_ids: list[PyObjectId]) -> dict[PyObjectId, BaseTaskStatusCode]:
         if not task_ids:
             return {}
 
         tasks = await self.get_list(
             query={'_id': {'$in': task_ids}},
-            projection_model=TaskStatusOnlySchema,
+            projection_model=self.short_schema,
         )
 
         return {task.id: task.status.type for task in tasks}
-
-
-def get_task_service(
-    repo: Annotated[TaskRepository, Depends(get_task_repository)],
-    rdb: Annotated[Redis, Depends(get_redis)],
-    task_status_service: Annotated[TaskStatusService, Depends(get_task_status_service)],
-    task_template_service: Annotated[TaskTemplateService, Depends(get_task_tpl_service)],
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
-    collections_service: Annotated[CollectionService, Depends(get_collection_service)],
-    minion_service: Annotated[MinionService, Depends(get_minion_service)],
-    job_service: Annotated[JobService, Depends(get_job_service)],
-    pillar_service: Annotated[PillarService | None, Depends(get_pillar_service)] = None,
-) -> TaskService:
-    return TaskService(
-        repo=repo,
-        rdb=rdb,
-        task_status_service=task_status_service,
-        task_template_service=task_template_service,
-        task_minion_service=task_minion_service,
-        collections_service=collections_service,
-        minion_service=minion_service,
-        job_service=job_service,
-        pillar_service=pillar_service,
-    )

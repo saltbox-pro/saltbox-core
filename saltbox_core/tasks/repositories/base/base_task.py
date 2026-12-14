@@ -1,13 +1,16 @@
 import re
-from typing import Annotated, ClassVar
+from functools import cached_property
+from typing import ClassVar
 
 import pymongo
-from fastapi import Depends
-from pymongo.asynchronous.database import AsyncDatabase
+from pydantic import BaseModel
 from pymongo.operations import _IndexKeyHint
 
 from saltbox_core.pillars.schemas import PillarTgtType
-from saltbox_core.tasks.schemas.task import TaskModel
+from saltbox_core.tasks.repositories.base.minion import BaseMinionRepository
+from saltbox_core.tasks.repositories.base.status import BaseTaskStatusRepository
+from saltbox_core.tasks.schemas.base.base_task import BaseTaskModel
+from saltbox_core.tasks.schemas.base.status import BaseTaskStatusCode, TaskRunReason
 from saltbox_sdk.db.mongo.aggregations import (
     AddFieldsAggregationStage,
     AggregatedField,
@@ -15,13 +18,20 @@ from saltbox_sdk.db.mongo.aggregations import (
     LookupAggregationStage,
     UnwindAggregationStage,
 )
-from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository, MultilanguageFieldRepositoryMixin
+from saltbox_sdk.utilities.model_fields import get_field_type
 
 
-class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositoryMixin):
-    class Meta:
-        collection_name = 'tasks'
+class BaseTaskRepository[TaskModelT: BaseTaskModel](BaseMongoRepository[TaskModelT], MultilanguageFieldRepositoryMixin):
+    @property
+    def status_code_type(self) -> type[BaseTaskStatusCode]:
+        status_model = get_field_type(self.default_model, 'status', BaseModel)
+        return get_field_type(status_model, 'type', BaseTaskStatusCode)
+
+    class Meta(BaseMongoRepository.Meta, MultilanguageFieldRepositoryMixin.Meta):
+        pillar_tgt_type: ClassVar[PillarTgtType]
+        minion_repository: ClassVar[type[BaseMinionRepository]]
+        status_repository: ClassVar[type[BaseTaskStatusRepository]]
         auto_now_add_fields: ClassVar[list[str]] = ['created']
         auto_now_fields: ClassVar[list[str]] = ['modified']
         query_overrides: ClassVar[dict[re.Pattern, str]] = {
@@ -30,9 +40,16 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
         }
         collection_index_to_keys: ClassVar[dict[str, _IndexKeyHint]] = {
             'source_asc': [('source.type', pymongo.ASCENDING), ('source.id', pymongo.ASCENDING)],
-            'task_type_asc': [('task_type', pymongo.ASCENDING)],
         }
-        aggregations: ClassVar[AggregationsStore] = AggregationsStore(
+
+    @cached_property
+    def aggregations(self) -> AggregationsStore:
+        minion_repository = self.Meta.minion_repository(self._database)
+        minion_codes = minion_repository.status_code_type.values
+        minions_collection = minion_repository.Meta.collection_name
+        statuses_collection = self.Meta.status_repository.Meta.collection_name
+        status_counts = {code: {'$sum': {'$cond': [{'$eq': ['$status', code]}, 1, 0]}} for code in minion_codes}
+        return AggregationsStore(
             aggregations=[
                 AggregatedField(
                     field_name='target_collection',
@@ -62,9 +79,9 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
                     field_name='status',
                     stages=[
                         LookupAggregationStage(
-                            from_collection='task_statuses',
+                            from_collection=statuses_collection,
                             local_field='_id',
-                            foreign_field='task_id',
+                            foreign_field='obj_id',
                             as_field='status',
                             pipeline=[{'$sort': {'created': -1}}, {'$limit': 1}],
                         ),
@@ -89,12 +106,17 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
                     field_name='last_started_dt',
                     stages=[
                         LookupAggregationStage(
-                            from_collection='task_statuses',
+                            from_collection=statuses_collection,
                             local_field='_id',
-                            foreign_field='task_id',
+                            foreign_field='obj_id',
                             as_field='last_started',
                             pipeline=[
-                                {'$match': {'type': 'running', 'data.reason': 'started'}},
+                                {
+                                    '$match': {
+                                        'type': self.status_code_type.running,
+                                        'data.reason': TaskRunReason.started,
+                                    }
+                                },
                                 {'$sort': {'created': -1}},
                                 {'$limit': 1},
                             ],
@@ -107,79 +129,19 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
                     field_name='minions_count',
                     stages=[
                         LookupAggregationStage(
-                            from_collection='task_minions',
+                            from_collection=minions_collection,
                             local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.total',
-                            pipeline=[{'$count': 'count'}],
+                            foreign_field='obj_id',
+                            as_field='minions_count',
+                            pipeline=[{'$group': {'_id': None, 'total': {'$sum': 1}, **status_counts}}],
                         ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.pending',
-                            pipeline=[{'$match': {'status': 'pending'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.busy',
-                            pipeline=[{'$match': {'status': 'busy'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.blocked',
-                            pipeline=[{'$match': {'status': 'blocked'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.unreachable',
-                            pipeline=[{'$match': {'status': 'unreachable'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.in_work',
-                            pipeline=[{'$match': {'status': 'in_work'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.success',
-                            pipeline=[{'$match': {'status': 'success'}}, {'$count': 'count'}],
-                        ),
-                        LookupAggregationStage(
-                            from_collection='task_minions',
-                            local_field='_id',
-                            foreign_field='task_id',
-                            as_field='minions_count.failed',
-                            pipeline=[{'$match': {'status': 'failed'}}, {'$count': 'count'}],
-                        ),
-                        UnwindAggregationStage(path='$minions_count.total', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.pending', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.busy', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.blocked', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.unreachable', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.in_work', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.success', preserve_null_and_empty_arrays=True),
-                        UnwindAggregationStage(path='$minions_count.failed', preserve_null_and_empty_arrays=True),
+                        UnwindAggregationStage(path='$minions_count', preserve_null_and_empty_arrays=True),
                         AddFieldsAggregationStage(
                             fields={
-                                'minions_count.total': {'$ifNull': ['$minions_count.total.count', 0]},
-                                'minions_count.pending': {'$ifNull': ['$minions_count.pending.count', 0]},
-                                'minions_count.busy': {'$ifNull': ['$minions_count.busy.count', 0]},
-                                'minions_count.blocked': {'$ifNull': ['$minions_count.blocked.count', 0]},
-                                'minions_count.unreachable': {'$ifNull': ['$minions_count.unreachable.count', 0]},
-                                'minions_count.in_work': {'$ifNull': ['$minions_count.in_work.count', 0]},
-                                'minions_count.success': {'$ifNull': ['$minions_count.success.count', 0]},
-                                'minions_count.failed': {'$ifNull': ['$minions_count.failed.count', 0]},
+                                'minions_count': {
+                                    name: {'$ifNull': [f'$minions_count.{name}', 0]}
+                                    for name in ('total', *minion_codes)
+                                }
                             }
                         ),
                     ],
@@ -189,14 +151,14 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
                     stages=[
                         LookupAggregationStage(
                             from_collection='pillars',
-                            let={'task_id': '$_id'},
+                            let={'obj_id': '$_id'},
                             pipeline=[
                                 {
                                     '$match': {
                                         '$expr': {
                                             '$and': [
-                                                {'$eq': ['$tgt_id', '$$task_id']},
-                                                {'$eq': ['$tgt_type', PillarTgtType.TASK.value]},
+                                                {'$eq': ['$tgt_id', '$$obj_id']},
+                                                {'$eq': ['$tgt_type', self.Meta.pillar_tgt_type.value]},
                                             ]
                                         }
                                     }
@@ -234,7 +196,3 @@ class TaskRepository(BaseMongoRepository[TaskModel], MultilanguageFieldRepositor
                 ),
             ]
         )
-
-
-def get_task_repository(db: Annotated[AsyncDatabase, Depends(get_mongo)]) -> TaskRepository:
-    return TaskRepository(db)

@@ -426,14 +426,11 @@ async def source_update_apply_git_task(
             guard_check = await orchestrator.update_check_git(PyObjectId(source_id))
             if guard_check.token != token:
                 raise SourceUpdateConflictException(source_id=str(source_id))
+            stopped_tasks = []
             if stop_dependents:
                 await progress.set_progress(TaskState.STARTED, 'Stopping dependant tasks')
-                stopped_tasks = await orchestrator.stop_dependant_tasks(
-                    task_ids=[task.id for task in guard_check.dependant_tasks],
-                )
+                stopped_tasks = await orchestrator.stop_dependant_tasks(guard_check.dependant_tasks)
                 await progress.set_progress(TaskState.STARTED, 'Dependants stopped')
-            else:
-                stopped_tasks = []
             await orchestrator.discover(PyObjectId(source_id))
             await orchestrator.prepare(PyObjectId(source_id))
             await orchestrator.sync(PyObjectId(source_id))
@@ -471,14 +468,11 @@ async def source_update_apply_archive_task(
             guard_check = await orchestrator.update_check_archive(PyObjectId(source_id))
             if guard_check.token != token:
                 raise SourceUpdateConflictException(source_id=str(source_id))
+            stopped_tasks = []
             if stop_dependents:
                 await progress.set_progress(TaskState.STARTED, 'Stopping dependant tasks')
-                stopped_tasks = await orchestrator.stop_dependant_tasks(
-                    task_ids=[task.id for task in guard_check.dependant_tasks]
-                )
+                stopped_tasks = await orchestrator.stop_dependant_tasks(guard_check.dependant_tasks)
                 await progress.set_progress(TaskState.STARTED, 'Dependants stopped')
-            else:
-                stopped_tasks = []
             await orchestrator.update_archive_apply(PyObjectId(source_id))
             await progress.set_progress(TaskState.STARTED, 'Archive update applied')
             await orchestrator.discover(PyObjectId(source_id))

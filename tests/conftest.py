@@ -1,6 +1,14 @@
 import mongomock
 import pytest
 
+from saltbox_core.minion_collections.repositories.collection import CollectionRepository
+from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
+from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
+from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
+from saltbox_core.tasks.repositories.task.task import TaskRepository
+from saltbox_core.tasks.services.policy.minion import PolicyMinionService
+from saltbox_core.tasks.services.task.minion import TaskMinionService
+
 
 def _project(doc, projection):
     result = {}
@@ -242,3 +250,18 @@ def mocked_db(mocker):
     returns it for use in tests.
     """
     return AsyncMockDatabase(mocker)
+
+
+@pytest.fixture
+def task_minion_service(mocked_db, mocker):
+    return TaskMinionService(TaskMinionRepository(mocked_db), mocker.MagicMock(), TaskRepository(mocked_db))
+
+
+@pytest.fixture
+def policy_minion_service(mocked_db, mocker):
+    return PolicyMinionService(
+        PolicyMinionRepository(mocked_db),
+        mocker.MagicMock(),
+        PolicyRepository(mocked_db),
+        CollectionRepository(mocked_db),
+    )

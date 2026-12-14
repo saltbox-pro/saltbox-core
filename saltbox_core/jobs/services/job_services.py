@@ -78,44 +78,23 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
         return 'job_service'
 
     def _get_notify_channel(self, obj: BaseModel, action: str) -> str | None:
-        if not hasattr(obj, 'id'):
+        if action not in ('create', 'update', 'delete') or not hasattr(obj, 'id'):
             return None
-
-        channels: dict[str, str] = {
-            'create': f'job:{obj.id}:create',
-            'update': f'job:{obj.id}:update',
-            'delete': f'job:{obj.id}:delete',
-        }
-
-        if (
-            hasattr(obj, 'source')
-            and obj.source
-            and hasattr(obj.source, 'type')
-            and hasattr(obj.source, 'id')
-            and obj.source.type == 'task'
-        ):
-            channels.update(
-                {
-                    'create_task': f'task-job:{obj.source.id}:{obj.id}:create',
-                    'update_task': f'task-job:{obj.source.id}:{obj.id}:update',
-                    'delete_task': f'task-job:{obj.source.id}:{obj.id}:delete',
-                }
-            )
-
-        return channels.get(action)
+        return f'job:{obj.id}:{action}'
 
     async def run_notify(self, obj_id: PyObjectId, action: str) -> None:
         try:
             obj = await self.get(query=obj_id, projection_model=self.notify_schema)
 
             channel = self._get_notify_channel(obj=obj, action=action)
-            task_channel = self._get_notify_channel(obj=obj, action=f'{action}_task')
+            if channel is None:
+                return
+            message = self._prepare_pub_message(obj=obj)
 
             async with self.rdb.pipeline() as pipe:
-                if channel:
-                    pipe.publish(channel=channel, message=self._prepare_pub_message(obj=obj))
-                if task_channel:
-                    pipe.publish(channel=task_channel, message=self._prepare_pub_message(obj=obj))
+                pipe.publish(channel=channel, message=message)
+                if isinstance(obj, JobModel) and obj.source.type in ('task', 'policy') and obj.source.id:
+                    pipe.publish(channel=f'{obj.source.type}-job:{obj.source.id}:{obj.id}:{action}', message=message)
 
                 await pipe.execute()
         except redis_exceptions.RedisError as e:

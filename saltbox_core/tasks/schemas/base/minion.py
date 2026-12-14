@@ -1,43 +1,45 @@
-from enum import StrEnum
+from typing import cast
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from saltbox_core.jobs.schemas.job_return_schemas import JobReturnStatus
-from saltbox_core.tasks.schemas.task import CollectionShort, TaskRequirement, TaskTemplateShort
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
+from saltbox_sdk.utilities.advanced_str_enum import AdvancedStrEnum, EnumItem
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime
 
 # Task minion
 
 
-class TaskMinionStatus(StrEnum):
-    pending = 'pending'
-    blocked = 'blocked'
-    unreachable = 'unreachable'
-    busy = 'busy'
-    in_work = 'in_work'
-    success = 'success'
-    failed = 'failed'
+class BaseMinionStatusCode(AdvancedStrEnum):
+    pending = EnumItem()
+    busy = EnumItem()
+    in_work = EnumItem()
+    success = EnumItem()
+    failed = EnumItem()
+
+
+class BaseMinionStatusFields[MinionStatusCodeT: BaseMinionStatusCode](BaseModel):
+    status: MinionStatusCodeT = Field(title='Status', default=cast(MinionStatusCodeT, 'pending'), validate_default=True)
 
 
 class TaskMinionReadOnlyFieldsMixin(BaseModel):
-    task_id: PyObjectId = Field(title='Task ID')
+    obj_id: PyObjectId = Field(title='Object ID')
     minion_inner_id: PyObjectId = Field(title='Minion Mongo ID')
 
 
-class TaskMinionEditableFieldsMixin(BaseModel):
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
-
+class BaseMinionEditableFieldsMixin[MinionStatusCodeT: BaseMinionStatusCode](BaseMinionStatusFields[MinionStatusCodeT]):
     start_last_dt: TimezoneAwareDatetime | None = Field(title='Last job start dt', default=None)
     finished_dt: TimezoneAwareDatetime | None = Field(title='Processing finished dt', default=None)
     check_unactive_last_job_dt: TimezoneAwareDatetime | None = Field(title='Last check unactive dt', default=None)
 
 
-class TaskMinionCreateSchema(TaskMinionReadOnlyFieldsMixin, TaskMinionEditableFieldsMixin): ...
+class BaseMinionCreateSchema[MinionStatusCodeT: BaseMinionStatusCode](
+    TaskMinionReadOnlyFieldsMixin, BaseMinionEditableFieldsMixin[MinionStatusCodeT]
+): ...
 
 
-class TaskMinionUpdateSchema(TaskMinionEditableFieldsMixin):
+class BaseMinionUpdateSchema[MinionStatusCodeT: BaseMinionStatusCode](BaseMinionEditableFieldsMixin[MinionStatusCodeT]):
     model_config = ConfigDict(extra='ignore')
 
 
@@ -49,11 +51,11 @@ class TaskMinionJoinedFieldsMixin(BaseModel):
     count_runs: int = Field(title='Count runs')
 
 
-class TaskMinionModel(
+class BaseMinionModel[MinionStatusCodeT: BaseMinionStatusCode](
     TaskMinionJoinedFieldsMixin,
     CreatedModifiedMixin,
     TaskMinionReadOnlyFieldsMixin,
-    TaskMinionEditableFieldsMixin,
+    BaseMinionEditableFieldsMixin[MinionStatusCodeT],
     IDMixin,
 ): ...
 
@@ -62,7 +64,7 @@ class TaskMinionModel(
 
 
 class TaskMinionInnerIdOnly(IDMixin):
-    task_id: PyObjectId = Field(title='Task ID')
+    obj_id: PyObjectId = Field(title='Object ID')
     minion_inner_id: PyObjectId = Field(title='Minion Mongo ID')
 
 
@@ -76,37 +78,9 @@ class TaskMinionForTaskStatusUpdateSchema(IDMixin):
 
 
 class TaskMinionLockedSchema(IDMixin):
-    task_id: PyObjectId = Field(title='Task ID')
+    obj_id: PyObjectId = Field(title='Object ID')
     minion_id: str = Field(title='Minion ID')
     count_runs: int = Field(title='Count runs')
-
-
-class TaskMinionForRequirementsCheckSchema(IDMixin):
-    minion_inner_id: PyObjectId = Field(title='Minion Mongo ID')
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
-
-
-class TaskForTaskMinionMinionSchema(IDMixin):
-    description: str = Field(title='Description', default='')
-    weight: int = Field(title='Weight', default=1000)
-    requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
-
-
-class TaskMinionForPolicySchema(CreatedModifiedMixin, IDMixin):
-    task_id: PyObjectId = Field(title='Task ID')
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
-    start_last_dt: TimezoneAwareDatetime | None = Field(title='Last job start dt', default=None)
-    finished_dt: TimezoneAwareDatetime | None = Field(title='Processing finished dt', default=None)
-
-    # Joined fields
-    task: TaskForTaskMinionMinionSchema = Field(title='Task')
-    task_template: TaskTemplateShort | None = Field(title='Task template', default=None)
-    target_collection: CollectionShort = Field(title='Target collection', exclude=True)
-
-
-class MinionPolicyGroupSchema(BaseModel):
-    target_collection: CollectionShort = Field(title='Target collection')
-    policies: list[TaskMinionForPolicySchema] = Field(title='Policies', default_factory=list)
 
 
 # REST
@@ -118,9 +92,10 @@ class TaskMinionListBody(SkipLimitParams, QueryParams, SortParams):
     )
 
 
-class TaskMinionListResponse(CreatedModifiedMixin, IDMixin):
+class BaseMinionListResponse[MinionStatusCodeT: BaseMinionStatusCode](
+    BaseMinionStatusFields[MinionStatusCodeT], CreatedModifiedMixin, IDMixin
+):
     minion_inner_id: PyObjectId = Field(title='Minion Mongo ID')
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
     start_last_dt: TimezoneAwareDatetime | None = Field(title='Last job start dt', default=None)
     finished_dt: TimezoneAwareDatetime | None = Field(title='Processing finished dt', default=None)
 
@@ -136,10 +111,9 @@ class TaskMinionExportBody(QueryParams, SortParams):
     )
 
 
-class TaskMinionExportSchema(BaseModel):
+class BaseMinionExportSchema[MinionStatusCodeT: BaseMinionStatusCode](BaseMinionStatusFields[MinionStatusCodeT]):
     minion_id: str = Field(title='Minion ID')
     master: str = Field(title='Master')
-    status: TaskMinionStatus = Field(title='Status', default=TaskMinionStatus.pending)
     count_runs: int = Field(title='Count runs')
     start_last_dt: TimezoneAwareDatetime | None = Field(title='Last job start dt', default=None)
     finished_dt: TimezoneAwareDatetime | None = Field(title='Processing finished dt', default=None)

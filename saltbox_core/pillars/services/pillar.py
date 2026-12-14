@@ -109,7 +109,7 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
                 if not await self._collection_service.exists(query={'_id': tgt_id}):
                     raise PillarTgtNotFoundException()
                 return tgt_id, f'{data.tgt_type}:{tgt_id};user:{data.created_by.sub}'
-            case PillarTgtType.TASK:
+            case PillarTgtType.TASK | PillarTgtType.POLICY:
                 return tgt_id, f'{data.tgt_type}:{tgt_id}'
             case PillarTgtType.TASK_TPL:
                 return tgt_id, f'{data.tgt_type}:{tgt_id};user:{data.created_by.sub}'
@@ -150,10 +150,11 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
             )
         return merge_result
 
-    async def create_for_task(
+    async def create_for_target(
         self,
         *,
-        task_id: PyObjectId,
+        tgt_type: PillarTgtType,
+        tgt_id: PyObjectId,
         pillars: dict[str, JsonValue],
         user: UserShort,
         secret_pillar_names: list[str] | None = None,
@@ -161,17 +162,11 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
         save_as_default: bool = False,
         session: MongoAsyncClientSession | None = None,
     ) -> None:
-        # TODO: maybe need to be removed
         deleted_count = await self.delete_many(
-            query={
-                '$or': [
-                    {'tgt_type': PillarTgtType.TASK, 'tgt_id': task_id},
-                    {'pillenv': f'task:{task_id}'},
-                ]
-            },
+            query={'tgt_type': tgt_type, 'tgt_id': tgt_id},
             session=session,
         )
-        logger.debug(f'Deleted {deleted_count} existing pillars for task {task_id}')
+        logger.debug('Deleted %s existing pillars for %s %s', deleted_count, tgt_type, tgt_id)
 
         if secret_pillar_names and task_template_id:
             default_secret_pillars = await self.get_list(
@@ -184,11 +179,8 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
             )
 
         new_pillars_data = []
-        created_for_task_count = 0
         for name, value in pillars.items():
             is_secret = secret_pillar_names is not None and name in secret_pillar_names
-
-            logger.debug(f'Processing pillar "{name}" for task {task_id} with value: {value} and is_secret={is_secret}')
 
             if is_secret and value == '*******' and task_template_id:
                 default_pillar = next((p for p in default_secret_pillars if p.name == name), None)
@@ -202,14 +194,12 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
             }
             new_pillars_data.append(pillar_data)
             pillar_create = PillarCreateSchema(
-                tgt_type=PillarTgtType.TASK,
-                tgt_id=task_id,
-                pillarenv=f'task:{task_id}',
+                tgt_type=tgt_type,
+                tgt_id=tgt_id,
                 **pillar_data,
             )
             await self.create(data=pillar_create, session=session)
-            created_for_task_count += 1
-        logger.debug(f'Created {created_for_task_count} pillars for task {task_id}')
+        logger.debug('Created %s pillars for %s %s', len(pillars), tgt_type, tgt_id)
 
         if save_as_default:
             logger.debug(f'Tryng to save pillars as default for task template {task_template_id}')

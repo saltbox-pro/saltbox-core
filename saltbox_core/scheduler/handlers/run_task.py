@@ -1,7 +1,7 @@
 from faststream.rabbit.annotations import ContextRepo
 
-from saltbox_core.tasks.schemas.task import TaskCreateInputSchema, TaskType
-from saltbox_core.tasks.services.task import TaskService
+from saltbox_core.tasks.schemas.task.task import TaskCreateInputSchema
+from saltbox_core.tasks.services.task.task import TaskService
 from saltbox_sdk.db.schemas_base import SYSTEM_SHORT_USER, Source
 from saltbox_sdk.scheduler.messages import RunTaskEventBusMessage
 
@@ -9,19 +9,10 @@ from saltbox_sdk.scheduler.messages import RunTaskEventBusMessage
 async def run_task_handler(message: RunTaskEventBusMessage, context: ContextRepo) -> dict:
     task_service: TaskService = context.get('task_service')
 
-    task_type = message.data.get('task_type', TaskType.classic)
-
-    if task_type == TaskType.policy:
-        msg = f'Task type "{task_type}" is not supported for scheduled tasks'
-        raise Exception(msg)
-
     task_id = await task_service.create(
         data=TaskCreateInputSchema.model_validate(
             {
-                'task_type': task_type,
                 'description': message.data.get('description', ''),
-                'weight': message.data.get('weight', 1000),
-                'requirements': message.data.get('requirements', []),
                 'collection_id': message.data.get('collection_id'),
                 'collection_slug': message.data.get('collection_slug'),
                 'query': message.data.get('query', {}),

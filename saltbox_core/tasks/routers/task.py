@@ -8,33 +8,29 @@ from saltbox_core.jobs.schemas.job_schemas import JobListBody, JobsListResponse
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.jobs.services.job_services import JobService, get_job_service
 from saltbox_core.minion_collections.schemas.filter import FiltersActions, MinionFilterSchema
-from saltbox_core.tasks.schemas.task import (
+from saltbox_core.tasks.schemas.base.base_task import (
     RestartFailedBody,
+    TaskListBody,
+    TasksActions,
+    TaskTargetingMastersBody,
+    TaskTargetingMasterSchema,
+)
+from saltbox_core.tasks.schemas.base.minion import TaskMinionExportBody, TaskMinionListBody, TaskMinionTgtOnlySchema
+from saltbox_core.tasks.schemas.base.status import TaskStatusListBody
+from saltbox_core.tasks.schemas.task.minion import TaskMinionExportSchema, TaskMinionListResponse
+from saltbox_core.tasks.schemas.task.status import TaskStatusModel
+from saltbox_core.tasks.schemas.task.task import (
     TaskBulkStopBody,
     TaskBulkStopResult,
     TaskCreateInputSchema,
     TaskCreateRequestSchema,
-    TaskListBody,
     TaskListResponseSchema,
     TaskModel,
-    TasksActions,
     TaskSafeUpdateSchema,
-    TaskTargetingMastersBody,
-    TaskTargetingMasterSchema,
 )
-from saltbox_core.tasks.schemas.tasks_minion import (
-    TaskMinionExportBody,
-    TaskMinionExportSchema,
-    TaskMinionListBody,
-    TaskMinionListResponse,
-    TaskMinionStatus,
-    TaskMinionTgtOnlySchema,
-)
-from saltbox_core.tasks.schemas.tasks_status import TaskStatusListBody, TaskStatusModel
-from saltbox_core.tasks.services.task import TaskService, get_task_service
-from saltbox_core.tasks.services.tasks_lifespan import TaskLifespanService, get_task_lifespan_service
-from saltbox_core.tasks.services.tasks_minion import TaskMinionService, get_task_minion_service
-from saltbox_core.tasks.services.tasks_status import TaskStatusService, get_task_status_service
+from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
+from saltbox_core.tasks.services.task.status import TaskStatusService, get_task_status_service
+from saltbox_core.tasks.services.task.task import TaskService, get_task_service
 from saltbox_core.utilities.model_schema import get_model_schema
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, Source, UserShort
@@ -171,7 +167,7 @@ async def task_statuses(
     body: Annotated[TaskStatusListBody, Body()],
     task_status_service: Annotated[TaskStatusService, Depends(get_task_status_service)],
 ) -> PaginatedResponse[TaskStatusModel]:
-    query = {'$and': [{'task_id': tid}, body.query]}
+    query = {'$and': [{'obj_id': tid}, body.query]}
 
     task_statuses_list = await task_status_service.get_list_paginated(
         query=query,
@@ -197,7 +193,7 @@ async def task_minions_list(
     body: Annotated[TaskMinionListBody, Body()],
     task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
 ) -> PaginatedResponse[TaskMinionListResponse]:
-    query = {'$and': [{'task_id': tid}, body.query]}
+    query = {'$and': [{'obj_id': tid}, body.query]}
 
     result = await task_minion_service.get_list_paginated(
         query=query,
@@ -224,7 +220,7 @@ async def task_minions_export(
     body: Annotated[TaskMinionExportBody, Body()],
     task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
 ) -> StreamingResponse:
-    query = {'$and': [{'task_id': tid}, body.query]}
+    query = {'$and': [{'obj_id': tid}, body.query]}
 
     columns = [(name, name) for name in TaskMinionExportSchema.model_fields]
     rows = task_minion_service.iter_export_rows(query, sort=body.sort)
@@ -244,7 +240,9 @@ async def task_jobs(
     tid: PyObjectId,
     body: Annotated[JobListBody, Body()],
     job_service: Annotated[JobService, Depends(get_job_service)],
+    task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> PaginatedResponse[JobsListResponse]:
+    await task_service.get(query=tid, projection_model=EmptyModel)
     query = {'$and': [{'source.type': 'task', 'source.id': str(tid)}, body.query]}
 
     task_jobs_list = await job_service.get_list_paginated(
@@ -274,7 +272,7 @@ async def task_return_data(
     job_return_service: Annotated[JobReturnService, Depends(get_job_return_service)],
 ) -> list[JobReturnModel]:
     task_minion = await task_minion_service.get(
-        query={'_id': task_minion_mongo_id, 'task_id': tid}, projection_model=TaskMinionTgtOnlySchema
+        query={'_id': task_minion_mongo_id, 'obj_id': tid}, projection_model=TaskMinionTgtOnlySchema
     )
 
     query: dict[str, Any] = {
@@ -293,44 +291,27 @@ async def task_return_data(
 @router.post(
     '/{tid}/run',
     operation_id='task_run',
-    openapi_extra=GatewayEndpointConfig(
-        policy='core.tasks.run',
-        action=TasksActions.RUN,
-    ).model_dump(by_alias=True),
+    openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
-async def task_run(
-    tid: PyObjectId,
-    task_service: Annotated[TaskService, Depends(get_task_service)],
-) -> TaskModel:
+async def task_run(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
     await task_service.run(query=tid)
-
     return await task_service.get(query=tid)
 
 
 @router.post(
     '/{tid}/stop',
     operation_id='task_stop',
-    openapi_extra=GatewayEndpointConfig(
-        policy='core.tasks.run',
-        action=TasksActions.RUN,
-    ).model_dump(by_alias=True),
+    openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
-async def task_stop(
-    tid: PyObjectId,
-    task_service: Annotated[TaskService, Depends(get_task_service)],
-) -> TaskModel:
+async def task_stop(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
     await task_service.stop(query=tid)
-
     return await task_service.get(query=tid)
 
 
 @router.post(
     '/bulk_stop',
     operation_id='tasks_bulk_stop',
-    openapi_extra=GatewayEndpointConfig(
-        policy='core.tasks.run',
-        action=TasksActions.RUN,
-    ).model_dump(by_alias=True),
+    openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def tasks_bulk_stop(
     body: Annotated[TaskBulkStopBody, Body()],
@@ -338,47 +319,23 @@ async def tasks_bulk_stop(
 ) -> list[TaskBulkStopResult]:
     task_ids = list(dict.fromkeys(body.task_ids))
     await task_service.stop(query=task_ids)
-    statuses = await task_service.get_task_statuses(task_ids=task_ids)
-
+    statuses = await task_service.get_task_statuses(task_ids)
     return [
-        TaskBulkStopResult(task_id=task_id, status=statuses[task_id]) for task_id in task_ids if task_id in statuses
+        TaskBulkStopResult.model_validate({'task_id': task_id, 'status': statuses[task_id]})
+        for task_id in task_ids
+        if task_id in statuses
     ]
 
 
 @router.post(
     '/{tid}/restart_failed',
     operation_id='restart_failed',
-    openapi_extra=GatewayEndpointConfig(
-        policy='core.tasks.run',
-        action=TasksActions.RUN,
-    ).model_dump(by_alias=True),
+    openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def restart_failed(
     tid: PyObjectId,
     body: Annotated[RestartFailedBody, Body()],
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
-    task_lifespan_service: Annotated[TaskLifespanService, Depends(get_task_lifespan_service)],
+    task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
-    query: dict[str, Any] = {'task_id': tid, 'status': TaskMinionStatus.failed}
-    subqueries: list[dict] = []
-
-    if body.minions_by_tgt:
-        subqueries.append(
-            {
-                '$or': [
-                    {'minion_id': minion_tgt.minion_id, 'master': minion_tgt.salt_master}
-                    for minion_tgt in body.minions_by_tgt
-                ]
-            }
-        )
-    if body.minions_by_ids:
-        subqueries.append({'minion_inner_id': {'$in': body.minions_by_ids}})
-
-    if subqueries:
-        query['$and'] = subqueries
-
-    task_minions = await task_minion_service.get_list(query=query, projection_model=EmptyModel)
-
-    await task_lifespan_service.restart_on_minions(minions_ids=[minion.id for minion in task_minions])
-
-    return await task_lifespan_service.get_full_task()
+    await task_service.restart_failed(tid, body)
+    return await task_service.get(query=tid)

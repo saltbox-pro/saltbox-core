@@ -34,8 +34,7 @@ def watcher(mocker):
     return watcher
 
 
-async def test_expired_jobs_are_selected_once_and_split_by_status(watcher, mocker):
-    mocker.patch('saltbox_core.jobs.jobs_watcher.process_task_job_error.kiq', mocker.AsyncMock())
+async def test_expired_jobs_are_selected_once_and_split_by_status(watcher):
     starting_job = _job('20261103120000000001', 'system')
     running_job = _job('20261103120000000002', 'system', status=JobStatus.running)
     watcher.job_service.get_list.return_value = [starting_job, running_job]
@@ -55,16 +54,21 @@ async def test_expired_jobs_are_selected_once_and_split_by_status(watcher, mocke
     watcher.finish_completed_jobs.assert_awaited_once_with({running_job.id})
 
 
-async def test_expired_starting_jobs_become_launch_errors(watcher, mocker):
-    kiq = mocker.patch('saltbox_core.jobs.jobs_watcher.process_task_job_error.kiq', mocker.AsyncMock())
-    task_job = _job('20261103120000000001', 'task')
+@pytest.mark.parametrize('source_type', ['task', 'task_system', 'policy', 'policy_system'])
+async def test_expired_starting_jobs_notify_only_changed_task_jobs(watcher, mocker, source_type):
+    kiq = mocker.patch('saltbox_core.tasks.tiq_tasks.process_task_job_error.kiq', mocker.AsyncMock())
+    task_job = _job('20261103120000000001', source_type)
     system_job = _job('20261103120000000002', 'system')
     started_meanwhile_job = _job('20261103120000000003', 'task')
     watcher.job_service.bulk_update.return_value = [task_job.id, system_job.id]
 
     await watcher._process_expired_starting_jobs([task_job, system_job, started_meanwhile_job])
 
-    kiq.assert_awaited_once_with(jid=task_job.jid, salt_master='salt')
+    watcher.job_service.bulk_update.assert_awaited_once_with(
+        query={'_id': {'$in': [task_job.id, system_job.id, started_meanwhile_job.id]}, 'status': JobStatus.starting},
+        data={'status': JobStatus.launch_error, 'launch_error_type': 'expired'},
+    )
+    kiq.assert_awaited_once_with(jid=task_job.jid, salt_master=task_job.salt_master)
 
 
 async def test_starting_jobs_not_removed_from_queue_are_kept(watcher, mocker):

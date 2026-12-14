@@ -2,16 +2,16 @@ from collections import defaultdict
 from typing import NamedTuple
 
 from saltbox_core.minion_collections.schemas.collection import CollectionOrderOnlySchema
-from saltbox_core.tasks.schemas.task import TaskRequirement, TaskRequirementResultType
-from saltbox_core.tasks.schemas.tasks_minion import TaskMinionStatus
-from saltbox_core.tasks.schemas.tasks_status import ACTIVE_TASK_STATUSES, TaskStatus
+from saltbox_core.tasks.schemas.policy.minion import PolicyMinionStatusCode
+from saltbox_core.tasks.schemas.policy.policy import PolicyRequirement, PolicyRequirementResultType
+from saltbox_core.tasks.schemas.policy.status import PolicyStatusCode
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 
 
 class PolicyOrderingItem(NamedTuple):
     id: PyObjectId
     weight: int
-    requirements: list[TaskRequirement]
+    requirements: list[PolicyRequirement]
 
 
 def order_ids_by_requirements(items: list[PolicyOrderingItem]) -> list[PyObjectId]:
@@ -73,28 +73,32 @@ def collection_order_path(
     return tuple(reversed(path))
 
 
-QUEUE_RESOLVED_STATUSES = (TaskMinionStatus.success, TaskMinionStatus.failed, TaskMinionStatus.unreachable)
+QUEUE_RESOLVED_STATUSES = (
+    PolicyMinionStatusCode.success,
+    PolicyMinionStatusCode.failed,
+    PolicyMinionStatusCode.unreachable,
+)
 
 
-def is_active_predecessor(task_status: TaskStatus | None, minion_status: TaskMinionStatus) -> bool:
-    if task_status not in ACTIVE_TASK_STATUSES:
+def is_active_predecessor(task_status: PolicyStatusCode | None, minion_status: PolicyMinionStatusCode) -> bool:
+    if task_status not in PolicyStatusCode.get_active_codes():
         return False
 
-    if task_status == TaskStatus.stopping:
-        return minion_status == TaskMinionStatus.in_work
+    if task_status == PolicyStatusCode.stopping:
+        return minion_status == PolicyMinionStatusCode.in_work
 
     return True
 
 
 class PolicyExecutionInfo(NamedTuple):
     task_id: PyObjectId
-    status: TaskMinionStatus
-    requirements: list[TaskRequirement]
+    status: PolicyMinionStatusCode
+    requirements: list[PolicyRequirement]
 
 
 def resolve_execution_status(
     task_id: PyObjectId, ordered_policies: list[PolicyExecutionInfo]
-) -> TaskMinionStatus | None:
+) -> PolicyMinionStatusCode | None:
     index = next((i for i, policy in enumerate(ordered_policies) if policy.task_id == task_id), None)
 
     if index is None:
@@ -102,19 +106,20 @@ def resolve_execution_status(
 
     predecessors = ordered_policies[:index]
     if any(predecessor.status not in QUEUE_RESOLVED_STATUSES for predecessor in predecessors):
-        return TaskMinionStatus.blocked
+        return PolicyMinionStatusCode.blocked
 
     statuses_by_task_id = {policy.task_id: policy.status for policy in ordered_policies}
 
     for requirement in ordered_policies[index].requirements:
         actual_status = statuses_by_task_id.get(requirement.task_id)
         satisfied = {
-            TaskRequirementResultType.only_success: actual_status == TaskMinionStatus.success,
-            TaskRequirementResultType.only_failed: actual_status == TaskMinionStatus.failed,
-            TaskRequirementResultType.any: actual_status in (TaskMinionStatus.success, TaskMinionStatus.failed),
+            PolicyRequirementResultType.only_success: actual_status == PolicyMinionStatusCode.success,
+            PolicyRequirementResultType.only_failed: actual_status == PolicyMinionStatusCode.failed,
+            PolicyRequirementResultType.any: actual_status
+            in (PolicyMinionStatusCode.success, PolicyMinionStatusCode.failed),
         }[requirement.result_type]
 
         if not satisfied:
-            return TaskMinionStatus.unreachable
+            return PolicyMinionStatusCode.unreachable
 
-    return TaskMinionStatus.pending
+    return PolicyMinionStatusCode.pending

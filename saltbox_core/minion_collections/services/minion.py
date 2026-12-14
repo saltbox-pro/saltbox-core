@@ -27,6 +27,7 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
+from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService, ProjectionModel
@@ -68,19 +69,15 @@ def _get_static_manual_categories(extra_static: dict[str, dict[str, list[dict[st
 
 
 class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreateSchema, MinionUpdateSchema]):
-    async def delete_by_ids(
-        self,
-        minion_ids: list[PyObjectId],
-        *,
-        session: MongoAsyncClientSession | None = None,
-    ) -> int:
+    async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
 
-        minions = await self.get_list(
-            {'_id': {'$in': minion_ids}}, session=session, projection_model=MinionTgtOnlySchema
-        )
-        deleted_count = await self.repo.delete_many({'_id': {'$in': minion_ids}}, session=session)
-        await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
+        async with get_mongo_session_with_transaction() as session:
+            query = {'_id': {'$in': minion_ids}}
+            minions = await self.get_list(query, session=session, projection_model=MinionTgtOnlySchema)
+            deleted_count = await self.repo.delete_many(query, session=session)
+            await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
+            await self.repo.delete_task_and_policy_links(minion_ids, session=session)
 
         for minion in minions:
             await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore

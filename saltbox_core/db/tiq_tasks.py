@@ -37,12 +37,18 @@ class _NotifyServicesStoreSingleton:
         from saltbox_core.minion_collections.services.minion import MinionService
         from saltbox_core.task_templates.repositories.template import TaskTemplateRepository
         from saltbox_core.task_templates.services.template import TaskTemplateService
-        from saltbox_core.tasks.repositories.task import TaskRepository
-        from saltbox_core.tasks.repositories.tasks_minion import TaskMinionRepository
-        from saltbox_core.tasks.repositories.tasks_status import TaskStatusRepository
-        from saltbox_core.tasks.services.task import TaskService
-        from saltbox_core.tasks.services.tasks_minion import TaskMinionService
-        from saltbox_core.tasks.services.tasks_status import TaskStatusService
+        from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
+        from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
+        from saltbox_core.tasks.repositories.policy.status import PolicyStatusRepository
+        from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
+        from saltbox_core.tasks.repositories.task.status import TaskStatusRepository
+        from saltbox_core.tasks.repositories.task.task import TaskRepository
+        from saltbox_core.tasks.services.policy.minion import PolicyMinionService
+        from saltbox_core.tasks.services.policy.policy import PolicyService
+        from saltbox_core.tasks.services.policy.status import PolicyStatusService
+        from saltbox_core.tasks.services.task.minion import TaskMinionService
+        from saltbox_core.tasks.services.task.status import TaskStatusService
+        from saltbox_core.tasks.services.task.task import TaskService
         from saltbox_sdk.db.mongo.config import get_mongo_db
         from saltbox_sdk.db.redis.config import get_redis_now
 
@@ -74,8 +80,12 @@ class _NotifyServicesStoreSingleton:
         pillar_repository = get_pillar_repository(db=mongo_db)
         task_template_service = TaskTemplateService(repo=task_template_repository, pillar_repo=pillar_repository)
         task_minion_repository = TaskMinionRepository(database=mongo_db)
-        task_minion_service = TaskMinionService(repo=task_minion_repository, rdb=rdb)
         task_repository = TaskRepository(database=mongo_db)
+        task_minion_service = TaskMinionService(task_minion_repository, rdb, task_repository)
+        policy_repository = PolicyRepository(database=mongo_db)
+        policy_minion_service = PolicyMinionService(
+            PolicyMinionRepository(mongo_db), rdb, policy_repository, collection_repository
+        )
         job_service = JobService(
             rdb=rdb,
             job_repository=job_repository,
@@ -94,11 +104,23 @@ class _NotifyServicesStoreSingleton:
             job_service=job_service,
         )
 
+        policy_service = PolicyService(
+            repo=policy_repository,
+            rdb=rdb,
+            task_status_service=PolicyStatusService(PolicyStatusRepository(mongo_db)),
+            task_template_service=task_template_service,
+            task_minion_service=policy_minion_service,
+            collections_service=collection_service,
+            minion_service=minion_service,
+            job_service=job_service,
+        )
         return {
             'job_return_service': job_return_service,
             'job_service': job_service,
             'task_service': task_service,
             'task_minion_service': task_minion_service,
+            'policy_service': policy_service,
+            'policy_minion_service': policy_minion_service,
         }
 
 

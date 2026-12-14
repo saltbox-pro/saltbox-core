@@ -21,6 +21,7 @@ from saltbox_core.task_templates.routers.schema import router as task_template_s
 from saltbox_core.task_templates.routers.source import router as task_template_source_router
 from saltbox_core.task_templates.routers.sshfs_file import router as task_template_file_router
 from saltbox_core.task_templates.routers.template import router as task_template_router
+from saltbox_core.tasks.routers.policy import router as policy_router
 from saltbox_core.tasks.routers.task import router as task_router
 from saltbox_core.tkq import broker, shutdown_broker, startup_broker
 from saltbox_core.utilities.httpx_client import HttpxClientSingletoneFactory
@@ -105,6 +106,7 @@ app.include_router(router=task_template_schema_router)
 app.include_router(filters_router)
 app.include_router(jobs_router)
 app.include_router(task_router)
+app.include_router(policy_router)
 app.include_router(collections_router)
 app.include_router(extra_data_router)
 app.include_router(minions_router)

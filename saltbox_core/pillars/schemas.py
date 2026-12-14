@@ -13,6 +13,7 @@ class PillarTgtType(StrEnum):
     MINION = 'minion'
     TASK_TPL = 'task_tpl'
     TASK = 'task'
+    POLICY = 'policy'
 
 
 class ReadOnlyShortFieldsMixin(BaseModel):

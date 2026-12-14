@@ -19,8 +19,6 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionModel,
 )
 from saltbox_core.minion_collections.services.minion import MinionService
-from saltbox_core.tasks.repositories.tasks_minion import TaskMinionRepository
-from saltbox_core.tasks.services.tasks_minion import TaskMinionService
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.exceptions import ObjectNotFoundException
 
@@ -297,11 +295,14 @@ async def test_merge_target_outside_collection(minion_service, collection, mocke
         )
 
 
-async def test_merge_route_deletes_source_task_minions(minion_service, collection, mocked_db, mocker):
+async def test_merge_route_deletes_source_memberships(
+    minion_service, collection, mocked_db, mocker, task_minion_service, policy_minion_service
+):
     source_id = await _create_minion(mocked_db, 'phantom')
     target_id = await _create_minion(mocked_db, 'real')
-    for minion_id in (source_id, target_id):
-        mocked_db['task_minions'].collection.insert_one({'task_id': PyObjectId(), 'minion_inner_id': minion_id})
+    for collection_name in ('task_minions', 'policy_minions'):
+        for minion_id in (source_id, target_id):
+            mocked_db[collection_name].collection.insert_one({'obj_id': PyObjectId(), 'minion_inner_id': minion_id})
 
     original_get = minion_service.get
 
@@ -313,15 +314,15 @@ async def test_merge_route_deletes_source_task_minions(minion_service, collectio
     mocker.patch.object(minion_service, 'get', get)
     collection_service = mocker.MagicMock()
     collection_service.get_by_slug = mocker.AsyncMock(return_value=collection)
-    task_minion_service = TaskMinionService(repo=TaskMinionRepository(mocked_db), rdb=mocker.MagicMock())
 
     minion = await minion_merge(
         MinionMergeBody(collection_slug='root', source_id=source_id, target_id=target_id),
         minion_service,
         collection_service,
         task_minion_service,
+        policy_minion_service,
     )
 
     assert minion.id == target_id
-    task_minion_ids = [doc['minion_inner_id'] for doc in mocked_db['task_minions'].collection.find()]
-    assert task_minion_ids == [target_id]
+    for collection_name in ('task_minions', 'policy_minions'):
+        assert [doc['minion_inner_id'] for doc in mocked_db[collection_name].collection.find()] == [target_id]

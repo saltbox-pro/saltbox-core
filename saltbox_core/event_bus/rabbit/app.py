@@ -28,12 +28,12 @@ from saltbox_core.pillars.services.pillar import get_pillar_service
 from saltbox_core.pillars.services.pillar_crypto import get_pillar_crypto_service
 from saltbox_core.task_templates.repositories.template import get_task_template_repository
 from saltbox_core.task_templates.services.template import get_task_tpl_service
-from saltbox_core.tasks.repositories.task import get_task_repository
-from saltbox_core.tasks.repositories.tasks_minion import get_task_minion_repository
-from saltbox_core.tasks.repositories.tasks_status import get_task_status_repository
-from saltbox_core.tasks.services.task import get_task_service
-from saltbox_core.tasks.services.tasks_minion import get_task_minion_service
-from saltbox_core.tasks.services.tasks_status import get_task_status_service
+from saltbox_core.tasks.repositories.task.minion import get_task_minion_repository
+from saltbox_core.tasks.repositories.task.status import get_task_status_repository
+from saltbox_core.tasks.repositories.task.task import get_task_repository
+from saltbox_core.tasks.services.task.minion import get_task_minion_service
+from saltbox_core.tasks.services.task.status import get_task_status_service
+from saltbox_core.tasks.services.task.task import get_task_service
 from saltbox_core.tkq import shutdown_broker, startup_broker
 from saltbox_sdk.config.logger_config import logger
 from saltbox_sdk.db.mongo.config import get_mongo_db, reset_mongo_client
@@ -75,11 +75,13 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
         crypto_service=get_pillar_crypto_service(),
     )
     task_template_service = get_task_tpl_service(repo=task_template_repository, pillar_repo=pillar_repository)
+    task_repository = get_task_repository(db=mongo_db)
     task_minion_repository = get_task_minion_repository(db=mongo_db)
-    task_minion_service = get_task_minion_service(repo=task_minion_repository, rdb=redis_db)
+    task_minion_service = get_task_minion_service(
+        repo=task_minion_repository, rdb=redis_db, object_repository=task_repository
+    )
     task_status_repository = get_task_status_repository(db=mongo_db)
     task_status_service = get_task_status_service(repo=task_status_repository)
-    task_repository = get_task_repository(db=mongo_db)
     job_service = get_job_service(
         rdb=redis_db,
         job_repository=job_repository,

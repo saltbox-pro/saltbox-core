@@ -18,8 +18,8 @@ class JobNewMessageHandler(BaseJobMessageHandler[JobForNewJobSaltHandlerSchema])
     """
 
     tag_patterns: ClassVar[list[re.Pattern[str]]] = [re.compile(r'^salt/job/(?P<jid>\d{20})/new$')]
-    METRIC_TAG = 'metrics:new_job'
-    METRIC_TASK_TAG = 'metrics:task:new_job'
+    METRIC_EVENT = 'new_job'
+    METRIC_TAG = f'metrics:{METRIC_EVENT}'
     # Mention: on salt-call call there is no salt/job/*/new event
     # (but salt/job/*/ret/* it is)
 
@@ -71,7 +71,6 @@ class JobNewMessageHandler(BaseJobMessageHandler[JobForNewJobSaltHandlerSchema])
         master_id: str,
         data: MessageDataType,
         job: JobForNewJobSaltHandlerSchema | None = None,
-        tid: str | None = None,
     ) -> None:
         if job:
             job_return_data = {
@@ -108,9 +107,7 @@ class JobNewMessageHandler(BaseJobMessageHandler[JobForNewJobSaltHandlerSchema])
 
         raise StopProcessing()
 
-    async def _prepare_metrics_data(
-        self, match: re.Match, master_id: str, tag: str, data: MessageDataType, tid: str | None = None
-    ) -> dict:
+    async def _prepare_metrics_data(self, match: re.Match, master_id: str, tag: str, data: MessageDataType) -> dict:
         metrics_data = await super()._prepare_metrics_data(match=match, master_id=master_id, tag=tag, data=data)
         metrics_data.update(
             {
@@ -120,8 +117,5 @@ class JobNewMessageHandler(BaseJobMessageHandler[JobForNewJobSaltHandlerSchema])
                 'stamp': format_iso8601_z(data['stamp']),
             }
         )
-
-        if tid:
-            metrics_data.update({'tid': tid})
 
         return metrics_data

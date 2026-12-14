@@ -52,7 +52,6 @@ async def test_delete_source_defers_cleanup_until_commit(outcome, tmp_path, mock
         repo=source_repo,
         template_service=template_service,
         file_service=SshfsFileService(sshfs_repo, sshfs_sync),
-        task_service=mocker.sentinel.task_service,
     )
 
     async def delete_source(**kwargs):

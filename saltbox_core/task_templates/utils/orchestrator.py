@@ -64,12 +64,13 @@ from saltbox_core.task_templates.services.sshfs_file import SshfsFileService, ge
 from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
 from saltbox_core.task_templates.utils.file_config import file_storage_config
 from saltbox_core.task_templates.utils.manifest import SourceServeUpdater, SshfsSync, get_sshfs_sync
-from saltbox_core.tasks.schemas.task import TaskListResponseSchema
-from saltbox_core.tasks.schemas.tasks_status import TaskStatus
-from saltbox_core.tasks.services.task import TaskService, get_task_service
+from saltbox_core.tasks.schemas.policy.policy import PolicyListResponseSchema
+from saltbox_core.tasks.schemas.task.task import TaskListResponseSchema
+from saltbox_core.tasks.services.policy.policy import PolicyService, get_policy_service
+from saltbox_core.tasks.services.task.task import TaskService, get_task_service
 from saltbox_core.utilities.filesystem import TreePermissionsApplicator
 from saltbox_core.utilities.httpx_client import HttpxClientSingletoneFactory
-from saltbox_sdk.db.mongo.schemas_base import PyObjectId
+from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.exceptions import ObjectNotFoundException
 
 yaml = YAML(typ='safe')
@@ -85,6 +86,7 @@ class SyncOrchestrator:
         master_service: MasterService,
         sshfs_sync_service: SshfsSync,
         task_service: TaskService,
+        policy_service: PolicyService,
         httpx_client: httpx.AsyncClient,
     ) -> None:
         self._source_service = source_service
@@ -95,6 +97,7 @@ class SyncOrchestrator:
         self._httpx_client = httpx_client
         self._sshfs_sync_service = sshfs_sync_service
         self._task_service = task_service
+        self._policy_service = policy_service
         self._manifest: ManifestSchema | None = None
         self._local_path: Path | None = None
         self._tmp_filename_digest_size = 16
@@ -1288,43 +1291,57 @@ class SyncOrchestrator:
                 changed_files.append(diff_file)
         return changed_files
 
-    async def stop_dependant_tasks(self, task_ids: list[PyObjectId] | None = None) -> list[PyObjectId]:
-        if not task_ids:
-            return []
+    async def stop_dependant_tasks(
+        self,
+        dependants: list[TaskListResponseSchema | PolicyListResponseSchema],
+    ) -> list[PyObjectId]:
+        tasks = self._task_service.status_code_type
+        policies = self._policy_service.status_code_type
+        groups = (
+            (
+                self._task_service,
+                [obj.id for obj in dependants if isinstance(obj, TaskListResponseSchema)],
+                [tasks.created, tasks.running],
+            ),
+            (
+                self._policy_service,
+                [obj.id for obj in dependants if isinstance(obj, PolicyListResponseSchema)],
+                [policies.created, policies.wait_minions, policies.running],
+            ),
+        )
+        stopped: list[PyObjectId] = []
+        for service, ids, statuses in groups:
+            if not ids:
+                continue
+            current = await service.get_list(
+                query={'_id': {'$in': ids}, 'status.type': {'$in': statuses}},
+                projection_model=EmptyModel,
+            )
+            for obj in current:
+                await service.stop(obj.id)
+                stopped.append(obj.id)
+        return stopped
 
-        logger.debug(f'Dependant task IDs: {task_ids}')
-        statuses = [
-            TaskStatus.created,
-            TaskStatus.wait_minions,
-            TaskStatus.running,
-        ]
-        query = {
-            '_id': {'$in': task_ids},
-            'status.type': {'$in': statuses},
-        }
-        dependant_tasks = await self._task_service.get_list(query=query)
-        stopped_tasks: list[PyObjectId] = []
-        for task in dependant_tasks:
-            await self._task_service.stop(task.id)
-            stopped_tasks.append(task.id)
-
-        return stopped_tasks
-
-    async def _get_dependant_tasks_for_templates(self, template_ids: list[PyObjectId]) -> list[TaskListResponseSchema]:
+    async def _get_dependant_tasks_for_templates(
+        self, template_ids: list[PyObjectId]
+    ) -> list[TaskListResponseSchema | PolicyListResponseSchema]:
         if not template_ids:
             return []
-        statuses = [
-            TaskStatus.created,
-            TaskStatus.wait_minions,
-            TaskStatus.running,
-        ]
-
-        dep_query = {
-            'task_template_id': {'$in': template_ids},
-            'status.type': {'$in': statuses},
-        }
-        dependant_tasks = await self._task_service.get_list(query=dep_query, projection_model=TaskListResponseSchema)
-        return dependant_tasks
+        tasks = self._task_service.status_code_type
+        policies = self._policy_service.status_code_type
+        template_query = {'task_template_id': {'$in': template_ids}}
+        dependant_tasks = await self._task_service.get_list(
+            query={**template_query, 'status.type': {'$in': [tasks.created, tasks.running]}},
+            projection_model=TaskListResponseSchema,
+        )
+        dependant_policies = await self._policy_service.get_list(
+            query={
+                **template_query,
+                'status.type': {'$in': [policies.created, policies.running, policies.wait_minions]},
+            },
+            projection_model=PolicyListResponseSchema,
+        )
+        return [*dependant_tasks, *dependant_policies]
 
     async def update_check_git(self, source_id: PyObjectId) -> TemplateSourceUpdateCheckResultSchema:
         repo = await self._get_repo_by_id(source_id)
@@ -1461,6 +1478,7 @@ async def get_sync_orchestrator(
     master_service: Annotated[MasterService, Depends(get_master_service)],
     sshfs_sync_service: Annotated[SshfsSync, Depends(get_sshfs_sync)],
     task_service: Annotated[TaskService, Depends(get_task_service)],
+    policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> SyncOrchestrator:
     httpx_client = HttpxClientSingletoneFactory.get_instance()
     return SyncOrchestrator(
@@ -1471,5 +1489,6 @@ async def get_sync_orchestrator(
         master_service=master_service,
         sshfs_sync_service=sshfs_sync_service,
         task_service=task_service,
+        policy_service=policy_service,
         httpx_client=httpx_client,
     )

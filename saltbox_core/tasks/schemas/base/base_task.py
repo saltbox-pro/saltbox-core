@@ -1,12 +1,12 @@
 from enum import StrEnum
-from typing import Any
+from typing import Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 from saltbox_bridge_messages import MasterStatus
 from saltbox_core.config import SETTINGS
 from saltbox_core.task_templates.schemas.template import TaskTemplateDefaultsSchema
-from saltbox_core.tasks.schemas.tasks_status import TaskStatus
+from saltbox_core.tasks.schemas.base.status import BaseTaskStatusCode
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams, SourceMixin, UserShort
 from saltbox_sdk.exceptions import SaltBoxValidationException
@@ -14,11 +14,6 @@ from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatet
 from saltbox_sdk.utilities.helpers import utc_now
 
 # Task
-
-
-class TaskType(StrEnum):
-    classic = 'classic'
-    policy = 'policy'
 
 
 class TaskTemplateShort(IDMixin):
@@ -32,14 +27,12 @@ class CollectionShort(IDMixin):
     title: str = Field(title='Collection title')
 
 
-class TaskStatusShort(CreatedModifiedMixin):
-    type: TaskStatus = Field(title='Status')
+class BaseTaskStatusShort[StatusCodeT: BaseTaskStatusCode](CreatedModifiedMixin):
+    type: StatusCodeT = Field(title='Status')
     data: dict = Field(title='Status data', default_factory=dict)
 
 
-class TaskReadOnlyFieldsMixin(SourceMixin):
-    task_type: TaskType = Field(title='Task type')
-
+class BaseTaskReadOnlyFieldsMixin(SourceMixin):
     target_collection_id: PyObjectId = Field(title='Target ID')
     target_query: dict[str, Any] = Field(title='Target query', default={})
 
@@ -52,22 +45,8 @@ class TaskReadOnlyFieldsMixin(SourceMixin):
     user: UserShort
 
 
-class TaskRequirementResultType(StrEnum):
-    only_success = 'only_success'
-    only_failed = 'only_failed'
-    any = 'any'
-
-
-class TaskRequirement(BaseModel):
-    task_id: PyObjectId = Field(title='Task ID')
-    result_type: TaskRequirementResultType = Field(title='Task result type')
-
-
-class TaskEditableFieldsMixin(BaseModel):
+class BaseTaskEditableFieldsMixin(BaseModel):
     description: str = Field(title='Description', default='')
-
-    weight: int = Field(title='Weight', default=1000)
-    requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
 
     batch_size: int = Field(title='Batch size', ge=0, default=SETTINGS.tasks_defaults_batch_size)
     max_jobs_count_at_same_time: int = Field(
@@ -92,9 +71,13 @@ class TaskTargetCollectionJoinedFieldsMixin(BaseModel):
     target_collection: CollectionShort = Field(title='Target collection')
 
 
-class TaskStatusJoinedFieldsMixin(BaseModel):
-    status: TaskStatusShort = Field(
-        title='Status', default=TaskStatusShort(type=TaskStatus.created, created=utc_now(), modified=utc_now())
+class BaseTaskStatusJoinedFieldsMixin[StatusCodeT: BaseTaskStatusCode](BaseModel):
+    status: BaseTaskStatusShort[StatusCodeT] = Field(
+        title='Status',
+        default_factory=lambda: BaseTaskStatusShort(
+            type=BaseTaskStatusCode.created, created=utc_now(), modified=utc_now()
+        ),
+        validate_default=True,
     )
 
 
@@ -107,51 +90,41 @@ class TaskLastStartedJoinedFieldsMixin(BaseModel):
     last_started_dt: TimezoneAwareDatetime | None = Field(title='Last started datetime', default=None)
 
 
-class TaskJobJoinedFieldsMixin[TaskJobJoinedSchema: BaseModel](BaseModel):
-    jobs: list[TaskJobJoinedSchema] = Field(title='Jobs', default=[])
-
-
-class TaskMinionsCountAggregation(BaseModel):
+class BaseTaskMinionsCountAggregation(BaseModel):
     total: int = Field(title='Total number of minions', default=0)
     pending: int = Field(title='Pending minions', default=0)
     busy: int = Field(title='Busy', default=0)
-    blocked: int = Field(title='Blocked', default=0)
-    unreachable: int = Field(title='Unreachable', default=0)
     in_work: int = Field(title='In work', default=0)
     success: int = Field(title='Success', default=0)
     failed: int = Field(title='Failed', default=0)
 
 
-class TaskAggregatedFieldsMixin(BaseModel):
-    minions_count: TaskMinionsCountAggregation = Field()
+class TaskAggregatedFieldsMixin[MinionsCountT: BaseTaskMinionsCountAggregation](BaseModel):
+    minions_count: MinionsCountT = Field()
     pillars: dict[str, JsonValue] = Field(title='Pillars', default_factory=dict)
 
 
-class TaskComputedFieldsMixin(BaseModel): ...
+class BaseTaskCreateSchema(BaseTaskEditableFieldsMixin, BaseTaskReadOnlyFieldsMixin): ...
 
 
-class TaskCreateSchema(TaskEditableFieldsMixin, TaskReadOnlyFieldsMixin): ...
-
-
-class TaskUpdateSchema(TaskEditableFieldsMixin):
-    status: TaskStatus | None = Field(title='Status', default=None, exclude=True)
+class BaseTaskUpdateSchema[StatusCodeT: BaseTaskStatusCode](BaseTaskEditableFieldsMixin):
+    status: StatusCodeT | None = Field(title='Status', default=None, exclude=True)
 
     model_config = ConfigDict(
         extra='ignore',
     )
 
 
-class TaskModel(
+class BaseTaskModel[StatusCodeT: BaseTaskStatusCode, MinionsCountT: BaseTaskMinionsCountAggregation](
     CreatedModifiedMixin,
     TaskTemplateJoinedFieldsMixin,
     TaskTargetCollectionJoinedFieldsMixin,
-    TaskStatusJoinedFieldsMixin,
+    BaseTaskStatusJoinedFieldsMixin[StatusCodeT],
     TaskStatusDataJoinedFieldsMixin,
     TaskLastStartedJoinedFieldsMixin,
-    TaskAggregatedFieldsMixin,
-    TaskEditableFieldsMixin,
-    TaskReadOnlyFieldsMixin,
-    TaskComputedFieldsMixin,
+    TaskAggregatedFieldsMixin[MinionsCountT],
+    BaseTaskEditableFieldsMixin,
+    BaseTaskReadOnlyFieldsMixin,
     IDMixin,
 ): ...
 
@@ -159,13 +132,13 @@ class TaskModel(
 # System
 
 
-class TaskForLifespanModel(
+class BaseTaskForLifespanModel[StatusCodeT: BaseTaskStatusCode](
     CreatedModifiedMixin,
     TaskTemplateJoinedFieldsMixin,
-    TaskStatusJoinedFieldsMixin,
+    BaseTaskStatusJoinedFieldsMixin[StatusCodeT],
     TaskLastStartedJoinedFieldsMixin,
-    TaskEditableFieldsMixin,
-    TaskReadOnlyFieldsMixin,
+    BaseTaskEditableFieldsMixin,
+    BaseTaskReadOnlyFieldsMixin,
     IDMixin,
 ): ...
 
@@ -174,23 +147,9 @@ class TaskForStatusUpdateSchema(IDMixin):
     max_retries: int = Field(title='Max retries', default=SETTINGS.tasks_defaults_max_retries)
 
 
-class TaskShortForUpdateSchema(TaskStatusJoinedFieldsMixin, IDMixin):
-    target_collection_id: PyObjectId = Field(title='Target collection id')
-
-
-class TaskStatusOnlySchema(TaskStatusJoinedFieldsMixin, IDMixin): ...
-
-
-class TaskWithTargetCollectionIdOnlySchema(IDMixin):
-    target_collection_id: PyObjectId = Field(title='Target collection id')
-
-
-class TaskPolicyForCollectionSchema(TaskStatusJoinedFieldsMixin, CreatedModifiedMixin, IDMixin):
-    description: str = Field(title='Description', default='')
-    weight: int = Field(title='Weight', default=1000, exclude=True)
-    requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
-
-    task_template: TaskTemplateShort | None = Field(title='Task template', default=None)
+class BaseTaskStatusOnlySchema[StatusCodeT: BaseTaskStatusCode](
+    BaseTaskStatusJoinedFieldsMixin[StatusCodeT], IDMixin
+): ...
 
 
 # REST
@@ -225,13 +184,8 @@ class TaskTargetingSchema(BaseModel):
         return self
 
 
-class TaskCreateRequestSchema(TaskTargetingSchema):
-    task_type: TaskType = Field(title='Task type')
-
+class BaseTaskCreateRequestSchema(TaskTargetingSchema):
     description: str = Field(title='Description', default='')
-
-    weight: int = Field(title='Weight', default=1000)
-    requirements: list[TaskRequirement] = Field(title='Requirements', default_factory=list)
 
     task_template_id: PyObjectId | None = Field(title='Task template id', default=None)
 
@@ -249,7 +203,7 @@ class TaskCreateRequestSchema(TaskTargetingSchema):
     save_pillars_as_default: bool = Field(title='Whether to save pillars as default for template', default=False)
 
     @model_validator(mode='after')
-    def validate_fun(self) -> 'TaskCreateRequestSchema':
+    def validate_fun(self) -> Self:
         if self.task_template_id is None and self.fun is None:
             msg = 'One of `task_template` or `fun` must be set'
             raise SaltBoxValidationException(msg)
@@ -261,8 +215,11 @@ class TaskCreateRequestSchema(TaskTargetingSchema):
         return self
 
 
-class TaskCreateInputSchema(TaskCreateRequestSchema, SourceMixin):
+class TaskCreateInputFieldsMixin(SourceMixin):
     user: UserShort
+
+
+class BaseTaskCreateInputSchema(BaseTaskCreateRequestSchema, TaskCreateInputFieldsMixin): ...
 
 
 class TaskTargetingMastersBody(TaskTargetingSchema, SortParams):
@@ -278,13 +235,8 @@ class TaskTargetingMasterSchema(BaseModel):
     not_active_minions_count: int = Field(title='Not active minions count', default=0)
 
 
-class TaskBulkStopBody(BaseModel):
-    task_ids: list[PyObjectId] = Field(min_length=1)
-
-
-class TaskBulkStopResult(BaseModel):
-    task_id: PyObjectId
-    status: TaskStatus
+class BaseTaskBulkStopResult[StatusCodeT: BaseTaskStatusCode](BaseModel):
+    status: StatusCodeT
 
 
 class RestartFailedBody(BaseModel):
@@ -292,29 +244,12 @@ class RestartFailedBody(BaseModel):
     minions_by_ids: list[PyObjectId] | None = Field(title='Minions by ids', default=None)
 
 
-class TaskListResponseSchema(
-    CreatedModifiedMixin,
-    TaskTemplateJoinedFieldsMixin,
-    TaskTargetCollectionJoinedFieldsMixin,
-    TaskStatusJoinedFieldsMixin,
-    TaskStatusDataJoinedFieldsMixin,
-    TaskLastStartedJoinedFieldsMixin,
-    TaskAggregatedFieldsMixin,
-    TaskEditableFieldsMixin,
-    TaskReadOnlyFieldsMixin,
-    TaskComputedFieldsMixin,
-    IDMixin,
-): ...
-
-
 class TaskListBody(SkipLimitParams, QueryParams, SortParams):
     model_config = ConfigDict(extra='ignore')
 
 
-class TaskSafeUpdateSchema(BaseModel):
+class BaseTaskSafeUpdateSchema(BaseModel):
     description: str | None = Field(title='Description', default=None)
-    weight: int | None = Field(title='Weight', default=None)
-    requirements: list[TaskRequirement] | None = Field(title='Requirements', default=None)
 
     batch_size: int | None = Field(title='Batch size', ge=0, default=None)
     max_jobs_count_at_same_time: int | None = Field(title='Max jobs count at some time', ge=1, default=None)

@@ -4,7 +4,8 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, field_ser
 
 from saltbox_core.task_templates.schemas.sshfs_file import SshfsFilePublicSchema
 from saltbox_core.task_templates.schemas.template import TaskTemplatePublicSchema
-from saltbox_core.tasks.schemas.task import TaskListResponseSchema
+from saltbox_core.tasks.schemas.policy.policy import PolicyListResponseSchema
+from saltbox_core.tasks.schemas.task.task import TaskListResponseSchema
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
@@ -70,7 +71,9 @@ class TemplateSourceUpdateCheckResultSchema(BaseModel):
     token: str = Field(title='Update token for the changes')
     files: list[DiffFile] = Field(default_factory=list, title='List of changed files')
     templates: list[TaskTemplatePublicSchema] = Field(default_factory=list, title='List of changed templates')
-    dependant_tasks: list[TaskListResponseSchema] = Field(default_factory=list, title='List of dependant tasks')
+    dependant_tasks: list[TaskListResponseSchema | PolicyListResponseSchema] = Field(
+        default_factory=list, title='List of dependant tasks and policies'
+    )
 
 
 class TemplateSourceImportFromGitSchema(BaseModel):

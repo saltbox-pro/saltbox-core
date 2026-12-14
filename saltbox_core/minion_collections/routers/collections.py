@@ -25,8 +25,8 @@ from saltbox_core.minion_collections.schemas.collection import (
 from saltbox_core.minion_collections.schemas.collection_membership import CollectionCountStatistics, StatisticsInterval
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.utils.membership_statistics import build_points, sample_times
-from saltbox_core.tasks.schemas.task import TaskPolicyForCollectionSchema
-from saltbox_core.tasks.services.task import TaskService, get_task_service
+from saltbox_core.tasks.schemas.policy.policy import PolicyForCollectionSchema
+from saltbox_core.tasks.services.policy.policy import PolicyService, get_policy_service
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
@@ -162,10 +162,10 @@ async def collection_retrieve(
 async def collection_policies_list(
     slug: str,
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
-    task_service: Annotated[TaskService, Depends(get_task_service)],
-) -> list[TaskPolicyForCollectionSchema]:
+    policy_service: Annotated[PolicyService, Depends(get_policy_service)],
+) -> list[PolicyForCollectionSchema]:
     collection = await collection_service.get_by_slug(slug)
-    return await task_service.get_policies_for_collection(target_collection_id=collection.id)
+    return await policy_service.get_policies_for_collection(target_collection_id=collection.id)
 
 
 @router.post(

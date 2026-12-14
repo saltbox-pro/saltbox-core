@@ -20,6 +20,7 @@ from saltbox_core.tasks.tiq_tasks import process_task_job_return
 from saltbox_core.utilities.jid import JID
 from saltbox_core.utilities.salt import fill_salt_kwarg_from_arg
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
+from saltbox_sdk.db.schemas_base import Source
 from saltbox_sdk.event_bus.utils import send_message
 from saltbox_sdk.exceptions import ObjectNotFoundException
 from saltbox_sdk.utilities.helpers import format_iso8601_z, make_aware
@@ -31,8 +32,8 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
     """
 
     tag_patterns: ClassVar[list[re.Pattern[str]]] = [re.compile(r'salt/job/(?P<jid>\d{20})/ret/(?P<mid>.+)')]
-    METRIC_TAG = 'metrics:job_return'
-    METRIC_TASK_TAG = 'metrics:task:job_return'
+    METRIC_EVENT = 'job_return'
+    METRIC_TAG = f'metrics:{METRIC_EVENT}'
     INVENTORY_SAVED_MSG_TAG = 'inventory_saved'
     INVENTORY_STATE = 'inventory'
     PILLAR_RENDER_ERROR = 'Pillar failed to render with the following messages:'
@@ -108,7 +109,6 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
         master_id: str,
         data: MessageDataType,
         job: JobForJobReturnSaltHandlerSchema | None = None,
-        tid: str | None = None,
     ) -> None:
         if not job:
             return
@@ -124,7 +124,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
         # TODO (@): "force=True" is temporary! Remove this after frontend changes to use WS with job-returns
         await self.job_service.update_status(jid=JID(jid), salt_master=master_id, force=True, notify=True)
 
-        if tid:
+        if job.source and job.source.type in ('task', 'policy') and job.source.id:
             await process_task_job_return.kiq(jid=jid, salt_master=master_id, minion_id=mid)  # type: ignore
 
         await self._refresh_broken_pillar(master_id=master_id, mid=mid, return_data=return_data)
@@ -328,7 +328,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
     async def _send_presence(self, master_id: str, mid: str) -> None:
         await self.minion_service.process_presence(master_id=master_id, minions=[mid])
 
-    async def _extract_job_status(self, data: MessageDataType) -> str:
+    def _extract_job_status(self, data: MessageDataType) -> str:
         if data.get(self._STATUS_SUCCESS, False):
             return self._STATUS_SUCCESS
         elif isinstance(data['return'], dict):
@@ -341,9 +341,10 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
                 return self._STATUS_PARTIAL_SUCCESS
         return self._STATUS_FAILED
 
-    async def _prepare_metrics_data(
-        self, match: re.Match, master_id: str, tag: str, data: MessageDataType, tid: str | None = None
-    ) -> dict:
+    def _execution_metric_fields(self, source: Source, data: MessageDataType) -> MessageDataType:
+        return {**super()._execution_metric_fields(source, data), 'job_status': self._extract_job_status(data)}
+
+    async def _prepare_metrics_data(self, match: re.Match, master_id: str, tag: str, data: MessageDataType) -> dict:
         metrics_data = await super()._prepare_metrics_data(match=match, master_id=master_id, tag=tag, data=data)
         metrics_data.update(
             {
@@ -352,8 +353,5 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
                 'stamp': format_iso8601_z(data['stamp']),
             }
         )
-
-        if tid:
-            metrics_data.update({'tid': tid, 'job_status': await self._extract_job_status(data)})
 
         return metrics_data

@@ -24,6 +24,8 @@ from saltbox_core.minion_collections.utils.activity_filter import (
 )
 from saltbox_core.minion_collections.utils.collection_filter import COLLECTION_FILTER_FIELD, parse_collection_filter
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind, build_unique_values_stages
+from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
+from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
 from saltbox_sdk.db.mongo.aggregations import (
     AbstractAggregationStage,
     AddFieldsAggregationStage,
@@ -81,6 +83,13 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         super().__init__(database=database)
         self.extra_data_repository = extra_data_repository
         self.collection_repository = collection_repository
+
+    async def delete_task_and_policy_links(
+        self, minion_ids: list[PyObjectId], *, session: MongoAsyncClientSession
+    ) -> None:
+        query = {'minion_inner_id': {'$in': minion_ids}}
+        await TaskMinionRepository(self._database).delete_many(query, session=session)
+        await PolicyMinionRepository(self._database).delete_many(query, session=session)
 
     async def last_activity_seconds_query_override(
         self, field_name: str, field_match: re.Match, field_value: Any, full_raw_query: dict

@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from saltbox_core.tasks.schemas.tasks_minion import MinionPolicyGroupSchema
+from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 
 
@@ -14,7 +14,7 @@ def test_minion_policy_response_includes_task_weight():
             '_id': PyObjectId(),
             'created': now,
             'modified': now,
-            'task_id': task_id,
+            'obj_id': task_id,
             'task': {'_id': task_id, 'weight': 37},
             'target_collection': collection,
         }],

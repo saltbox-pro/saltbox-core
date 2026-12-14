@@ -53,6 +53,7 @@ async def test_scheduled_task_saves_pillars_without_saving_defaults(mocked_db, m
         mocker.patch.object(service, '_notify')
         mocker.patch.object(service, 'run')
         result = await run_task_handler(message, context)
+        service.run.assert_awaited_once_with(query=ObjectId(result['task_id']))
 
     pillars = list(mocked_db.db.pillars.find())
     assert len(pillars) == 1

@@ -25,10 +25,6 @@ class JobErrorHandler(BaseMessageHandler):
             job = await self.job_service.get(
                 query={'jid': jid, 'salt_master': master_id}, projection_model=SourceWithIdOnlySchema
             )
-            tid: str | None = (
-                job.source.id if job and job.source and job.source.type in ['task', 'task_system'] else None
-            )
-
             await self.job_service.update(
                 query=job.id,
                 data={
@@ -37,7 +33,7 @@ class JobErrorHandler(BaseMessageHandler):
                 },
             )
 
-            if tid:
+            if job.source and job.source.type in ('task', 'task_system', 'policy', 'policy_system') and job.source.id:
                 await process_task_job_error.kiq(jid=jid, salt_master=master_id)  # type: ignore
 
         except ObjectNotFoundException:
