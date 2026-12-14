@@ -24,7 +24,6 @@ from saltbox_core.masters.schemas.system_schemas import (
     BurstJobsTestStatsResponse,
 )
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
-from saltbox_core.monitoring.controllers import check_masters
 from saltbox_sdk.db.redis.config import get_redis
 from saltbox_sdk.exceptions import NotFoundException
 
@@ -144,4 +143,4 @@ async def burst_jobs_test_get(
 async def ping_master(
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> dict[str, str]:
-    return await check_masters(master_service.repo.collection.database, manual=True)
+    return await master_service.ping_accepted()

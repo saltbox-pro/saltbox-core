@@ -8,23 +8,13 @@ from pymongo.asynchronous.database import AsyncDatabase
 from saltbox_bridge_messages import CoreEmptyMessage
 from saltbox_core.config import SETTINGS, logger
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
+from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.monitoring.periods import PeriodRepository, State, utc
+from saltbox_core.monitoring.timing import PING_TIMEOUT, missed_at
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.utilities.helpers import utc_now
 
 RETRY = timedelta(seconds=10)
-PING_TIMEOUT = 5
-# Allow two scheduler ticks for dispatch, while retaining the original due time as the gap boundary.
-DISPATCH = timedelta(seconds=2)
-LEASE = timedelta(seconds=PING_TIMEOUT + 3)
-
-
-def missed_at(row: dict[str, Any], now: datetime) -> datetime | None:
-    start = row.get('ping_started')
-    if start:
-        return utc(start) if utc(start) + LEASE <= now else None
-    due = row.get('ping_retry') or row.get('ping_due')
-    return utc(due) if due and utc(due) + DISPATCH < now else None
 
 
 def decide(
@@ -86,35 +76,11 @@ async def ping(name: str) -> str:
     return 'succeed' if response.get('status') == 'succeed' else 'error'
 
 
-def due_query(now: datetime) -> dict[str, Any]:
-    return {
-        'status': 'accepted',
-        '$and': [
-            {'$or': [{'ping_started': None}, {'ping_started': {'$lte': now - LEASE}}]},
-            {
-                '$or': [
-                    {'ping_retry': {'$lte': now}},
-                    {'ping_retry': None, 'ping_due': None},
-                    {'ping_retry': None, 'ping_due': {'$lte': now}},
-                    {'ping_started': {'$lte': now - LEASE}},
-                ]
-            },
-        ],
-    }
-
-
 async def check_one(db: AsyncDatabase, name: str, *, manual: bool) -> str:
     started = utc_now()
     token = uuid4().hex
-    query: dict[str, Any] = due_query(started)
-    if manual:
-        query = {'status': 'accepted', '$or': [{'ping_started': None}, {'ping_started': {'$lte': started - LEASE}}]}
-    query['master_id'] = name
-    row = await db.master.find_one_and_update(
-        query,
-        {'$set': {'ping_started': started, 'ping_token': token}},
-        projection={'availability': 1, 'ping_due': 1, 'ping_started': 1, 'ping_retry': 1, 'ping_failed': 1},
-    )
+    repo = MasterRepository(db)
+    row = await repo.claim_ping(name, started, token, manual=manual)
     if not row:
         return 'pending'
     result = await ping(name)
@@ -124,12 +90,7 @@ async def check_one(db: AsyncDatabase, name: str, *, manual: bool) -> str:
         fields['ping_retry'] = utc_now() + RETRY
 
     async def finish(tx: MongoTransaction) -> bool:
-        updated = await db.master.update_one(
-            {'_id': row['_id'], 'status': 'accepted', 'ping_token': token},
-            {'$set': fields},
-            session=tx.session,
-        )
-        if not updated.matched_count:
+        if not await repo.complete_ping(row['_id'], token, fields, tx.session):
             return False
         for state, at in changes:
             await PeriodRepository(db).transition('master', [row['_id']], name, state, at, tx.session)
@@ -138,10 +99,9 @@ async def check_one(db: AsyncDatabase, name: str, *, manual: bool) -> str:
     return result if await transact(finish) else 'unknown'
 
 
-async def check_masters(db: AsyncDatabase, *, manual: bool) -> dict[str, str]:
-    query = {'status': 'accepted'} if manual else due_query(utc_now())
-    names = [row['master_id'] async for row in db.master.find(query, {'master_id': 1})]
-    results = await asyncio.gather(*(check_one(db, name, manual=manual) for name in names), return_exceptions=True)
+async def check_masters(db: AsyncDatabase) -> dict[str, str]:
+    names = await MasterRepository(db).ping_targets()
+    results = await asyncio.gather(*(check_one(db, name, manual=True) for name in names), return_exceptions=True)
     response = {}
     for name, result in zip(names, results, strict=True):
         if isinstance(result, BaseException):

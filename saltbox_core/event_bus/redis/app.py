@@ -26,7 +26,6 @@ from saltbox_core.minion_collections.repositories.extra_data_category import get
 from saltbox_core.minion_collections.repositories.minion import MinionRepository, get_minion_repository
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
-from saltbox_core.monitoring.worker import run_monitor
 from saltbox_core.pillars.repository import PillarRepository, get_pillar_repository
 from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
 from saltbox_core.pillars.services.pillar_crypto import PillarCryptoService, get_pillar_crypto_service
@@ -115,12 +114,9 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     context.set_global('pillar_service', pillar_service)
     context.set_global('collection_service', collection_service)
 
-    monitor = asyncio.create_task(run_monitor(mongo_db))
     try:
         yield
     finally:
-        monitor.cancel()
-        await asyncio.gather(monitor, return_exceptions=True)
         await reset_mongo_client()
 
 

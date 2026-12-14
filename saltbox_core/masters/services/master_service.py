@@ -3,12 +3,13 @@ from typing import Annotated, Any, override
 
 from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
+from redis.exceptions import RedisError
 
-from saltbox_bridge_messages import CoreEmptyMessage, MasterStatus
-from saltbox_bridge_messages.configuration import BridgeConfigurationResponse, ControllerConfiguration
+from saltbox_bridge_messages import BridgeConfigurationResponse, ControllerConfiguration, CoreEmptyMessage, MasterStatus
+from saltbox_core.config import logger
+from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
 from saltbox_core.masters.repositories.configuration import (
     ConfigurationHistoryRepository,
-    ConfigurationOperationRepository,
 )
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
 from saltbox_core.masters.schemas.configuration import (
@@ -29,8 +30,10 @@ from saltbox_core.masters.services.configuration import (
     configuration_view,
     missing_configuration_channel,
 )
-from saltbox_core.monitoring.periods import PeriodRepository
+from saltbox_core.monitoring.controllers import check_masters, check_one
+from saltbox_core.monitoring.periods import History, PeriodRepository, Window
 from saltbox_core.monitoring.presence import pause_observations
+from saltbox_core.monitoring.timing import missed_at
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.db.schemas_base import PaginatedResponse
@@ -39,18 +42,25 @@ from saltbox_sdk.utilities.helpers import utc_now
 
 
 class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreateSchema, MasterUpdateSchema]):
+    async def availability_history(self, master_id: str, window: Window) -> History:
+        master = await self.get_by_master_id(master_id)
+        row = await self.repo.ping_deadlines(master.id)
+        return await PeriodRepository(self.repo.collection.database).history(
+            'master', master.id, window, missed_at(row, utc_now())
+        )
+
+    async def ping_accepted(self) -> dict[str, str]:
+        return await check_masters(self.repo.collection.database)
+
+    async def due_controllers(self) -> list[str]:
+        return await self.repo.ping_targets(utc_now())
+
+    async def ping_due(self, name: str) -> str:
+        return await check_one(self.repo.collection.database, name, manual=False)
+
     async def get_configuration(self, master_id: str) -> MasterConfigurationView:
         master = await self.repo.get({'master_id': master_id}, projection_model=MasterConfigurationProjection)
         view = configuration_view(master)
-        if view.operation:
-            journal = ConfigurationOperationRepository(self.repo.collection.database)
-            view.can_rollback = await journal.exists(
-                {
-                    'controller_id': master.id,
-                    'action': {'$in': ['save', 'save_apply', 'rollback']},
-                    'result': {'$in': ['saved', 'applied']},
-                }
-            )
         if (master.configuration is None or view.error == 'unavailable') and await missing_configuration_channel(
             master_id
         ):
@@ -108,7 +118,11 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             data = await send_message_and_wait_response_to_master(
                 CoreEmptyMessage(master=master.master_id), 'configuration', broker=get_faststream_broker()
             )
+        except (TimeoutResponseToMasterException, RedisError, OSError) as exc:
+            logger.warning('Controller %s configuration refresh failed (%s)', master_id, type(exc).__name__)
+            error = 'unavailable'
         except Exception:
+            logger.exception('Unexpected configuration refresh failure for %s', master_id)
             error = 'unavailable'
         else:
             try:
@@ -147,12 +161,19 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             state.checked_at = checked_at
             state.request_time_us = request_time_us
             state.error = error
-            changed = snapshot is not None and snapshot != state.snapshot
+            # Re-rendering identical files on boot changes their metadata. Keep the latest
+            # conflict token but only record revisions that the history API can explain.
+            changed = snapshot is not None and (
+                state.snapshot is None or bool(compare_snapshots(state.snapshot, snapshot))
+            )
             if snapshot is not None:
-                if changed and state.snapshot is not None:
+                if state.snapshot is not None:
                     old = state.snapshot.running.salt
                     new = snapshot.running.salt
-                    if any(old.get(k) != new.get(k) for k in ('transport', 'presence_events', 'minion_data_cache')):
+                    restarted = result == 'applied' and old.get('transport') == 'tcp'
+                    if restarted or any(
+                        old.get(k) != new.get(k) for k in ('transport', 'presence_events', 'minion_data_cache')
+                    ):
                         await pause_observations(
                             self.repo.collection.database, master.master_id, checked_at, tx.session
                         )
@@ -211,6 +232,7 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         session: MongoAsyncClientSession | None = None,
     ) -> MasterModel:
         async def pause(current: MongoAsyncClientSession) -> MasterModel:
+            deadlines = await self.repo.ping_deadlines(query, session=current)
             obj_id = await self.update(
                 query=query,
                 data={
@@ -228,7 +250,9 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             master = await self.get(query=obj_id, session=current)
             now = utc_now()
             db = self.repo.collection.database
-            await PeriodRepository(db).transition('master', [obj_id], master.master_id, 'unknown', now, current)
+            await PeriodRepository(db).transition(
+                'master', [obj_id], master.master_id, 'unknown', missed_at(deadlines, now) or now, current
+            )
             await pause_observations(db, master.master_id, now, current)
             return master
 

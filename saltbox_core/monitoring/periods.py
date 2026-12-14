@@ -2,13 +2,14 @@ from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 
 from bson import ObjectId
-from fastapi import HTTPException, Query
+from fastapi import Query
 from pydantic import AwareDatetime, BaseModel
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.operations import _IndexKeyHint
 
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
+from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.helpers import utc_now
 
 type Kind = Literal['master', 'minion']
@@ -30,9 +31,8 @@ def history_window(
     start, end = utc(start), utc(end)
     now = utc_now()
     if start >= min(end, now) or end - start > timedelta(days=30):
-        raise HTTPException(
-            status_code=422, detail='Expected a non-empty interval of up to 30 days starting in the past'
-        )
+        msg = 'Expected a non-empty interval of up to 30 days starting in the past'
+        raise SaltBoxValidationException(msg)
     return Window(start=start, end=min(end, now))
 
 
@@ -88,6 +88,15 @@ class PeriodRepository(BaseMongoRepository[StoredPeriod]):
         collection_index_options: ClassVar[dict[str, dict[str, Any]]] = {
             'unique_open_period': {'unique': True, 'partialFilterExpression': {'ended_at': None}},
         }
+
+    async def restore_online(self, ids: list[ObjectId], lost: datetime, session: AsyncClientSession) -> None:
+        subjects = {'kind': 'minion', 'subject_id': {'$in': ids}}
+        await self.collection.delete_many(
+            {**subjects, 'status': 'offline', 'started_at': lost, 'ended_at': None}, session=session
+        )
+        await self.collection.update_many(
+            {**subjects, 'status': 'online', 'ended_at': lost}, {'$set': {'ended_at': None}}, session=session
+        )
 
     async def transition(
         self, kind: Kind, ids: list[ObjectId], master_id: str, state: State, at: datetime, session: AsyncClientSession

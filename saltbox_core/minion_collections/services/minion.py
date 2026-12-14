@@ -28,8 +28,9 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
-from saltbox_core.monitoring.periods import PeriodRepository
-from saltbox_core.monitoring.presence import observe
+from saltbox_core.monitoring.periods import History, PeriodRepository, Window
+from saltbox_core.monitoring.presence import expire, observe
+from saltbox_core.monitoring.presence_repository import PresenceRepository
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
@@ -72,6 +73,15 @@ def _get_static_manual_categories(extra_static: dict[str, dict[str, list[dict[st
 
 
 class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreateSchema, MinionUpdateSchema]):
+    async def activity_history(self, mid: PyObjectId, collection: CollectionModel, window: Window) -> History:
+        await self.get_in_collection(mid, collection, projection_model=EmptyModel)
+        db = self.repo.collection.database
+        deadline = await PresenceRepository(db).deadline(mid)
+        return await PeriodRepository(db).history('minion', mid, window, deadline)
+
+    async def expire_observations(self) -> None:
+        await expire(self.repo.collection.database)
+
     async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
 

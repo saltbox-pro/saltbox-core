@@ -4,11 +4,12 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
-from saltbox_bridge_messages import MasterStatus, SshPubKeyModel
-from saltbox_bridge_messages.configuration import (
+from saltbox_bridge_messages import (
     BridgeConfigurationResponse,
     ConfigurationValues,
     ControllerConfiguration,
+    MasterStatus,
+    SshPubKeyModel,
 )
 from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema
@@ -18,6 +19,7 @@ from saltbox_sdk.exceptions import ObjectNotFoundException
 
 def snapshot(running=60, saved=60):
     return ControllerConfiguration(
+        write_protocol=2,
         salt_version='3008.5',
         bridge_version='0.4.0',
         running=ConfigurationValues(salt={'loop_interval': running}, bridge={'expire': None}),
@@ -65,6 +67,21 @@ async def test_history_only_on_change(controller, mocked_db):
     assert [item['revision'] for item in versions] == [1, 2, 3]
     assert [item['snapshot']['saved']['salt']['loop_interval'] for item in versions] == [60, 120, 120]
     assert [item['snapshot']['running']['salt']['loop_interval'] for item in versions] == [60, 60, 120]
+
+
+@pytest.mark.asyncio
+async def test_restart_without_value_changes_refreshes_token_only(controller):
+    from saltbox_core.masters.schemas.configuration import MasterConfigurationProjection
+
+    service, master = controller
+    for sequence in (1, 2):
+        config = snapshot().model_copy(update={'source_revision': str(sequence) * 64})
+        await service.record_configuration(master, sequence, config, None)
+
+    current = await service.repo.get(master.id, projection_model=MasterConfigurationProjection)
+    assert current.configuration.snapshot.source_revision == '2' * 64
+    assert current.configuration.revision == 1
+    assert (await service.configuration_history(master.master_id, 0, 10)).total == 1
 
 
 @pytest.mark.asyncio
@@ -151,8 +168,7 @@ async def test_configuration_uses_file_even_with_legacy_desired_values(controlle
 async def test_manual_file_change_can_be_applied_or_edited(controller, mocked_db):
     from uuid import uuid4
 
-    from fastapi import HTTPException
-
+    from saltbox_core.masters.exceptions import MasterServiceException
     from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
     from saltbox_core.masters.services.configuration_operations import build_changes
 
@@ -180,7 +196,7 @@ async def test_manual_file_change_can_be_applied_or_edited(controller, mocked_db
     await service.record_configuration(master, 2, changed, None)
     applied = await service.get_configuration(master.master_id)
     assert not any(row.pending for row in applied.parameters)
-    with pytest.raises(HTTPException) as error:
+    with pytest.raises(MasterServiceException) as error:
         build_changes(applied, apply.model_copy(update={'revision': applied.revision}))
     assert error.value.status_code == 409
 
@@ -279,15 +295,13 @@ def test_master_list_keeps_configuration_private(body):
 async def test_configuration_submission_and_duplicate(controller, mocker):
     from uuid import uuid4
 
-    from fastapi import HTTPException
-
-    from saltbox_bridge_messages.configuration_command import ConfigurationReceipt
+    from saltbox_bridge_messages import BridgeConfigurationCommandResponse
+    from saltbox_core.masters.exceptions import MasterServiceException
     from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
     from saltbox_core.masters.services import configuration_operations as control
 
     service, master = controller
     await service.record_configuration(master, 1, snapshot(), None)
-    mocker.patch.object(control, 'controller_key', return_value=bytes(32))
     request = ConfigurationUpdate.model_validate(
         {
             'operation_id': uuid4(),
@@ -299,7 +313,7 @@ async def test_configuration_submission_and_duplicate(controller, mocker):
     exchange = mocker.patch.object(
         control,
         'exchange',
-        return_value=ConfigurationReceipt(
+        return_value=BridgeConfigurationCommandResponse(
             master=master.master_id,
             operation_id=request.operation_id,
             nonce=uuid4(),
@@ -311,7 +325,6 @@ async def test_configuration_submission_and_duplicate(controller, mocker):
     for _ in range(2):
         view = await operations.submit(master.master_id, request, 'alice')
         assert view.operation.result == 'saved'
-        assert view.can_rollback
         assert view.revision == 2
         assert view.parameters[0].values == {'running': 60, 'saved': 120}
     exchange.assert_awaited_once()
@@ -321,7 +334,7 @@ async def test_configuration_submission_and_duplicate(controller, mocker):
     latest, original = history.data
     assert (latest.actor, latest.result) == ('alice', 'saved')
     assert original.actor is None and original.result is None
-    with pytest.raises(HTTPException) as conflict:
+    with pytest.raises(MasterServiceException) as conflict:
         await operations.submit(master.master_id, request, 'bob')
     assert conflict.value.status_code == 409
 
@@ -349,8 +362,7 @@ def test_interval_preserves_existing_fractions_but_requires_whole_seconds_for_ed
 def test_bad_parameter(field, value):
     from uuid import uuid4
 
-    from fastapi import HTTPException
-
+    from saltbox_core.masters.exceptions import MasterServiceException
     from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
     from saltbox_core.masters.services.configuration import parameters
     from saltbox_core.masters.services.configuration_operations import build_changes
@@ -363,7 +375,7 @@ def test_bad_parameter(field, value):
             'changes': [{'section': 'salt', 'name': field, 'value': value}],
         }
     )
-    with pytest.raises(HTTPException) as err:
+    with pytest.raises(MasterServiceException) as err:
         build_changes(SimpleNamespace(parameters=parameters(snapshot())), body)
     assert err.value.status_code == 422
 
@@ -372,9 +384,8 @@ def test_custom_configuration_lifecycle():
     from types import SimpleNamespace
     from uuid import uuid4
 
-    from fastapi import HTTPException
-
-    from saltbox_bridge_messages.configuration import OptionHint
+    from saltbox_bridge_messages import OptionHint
+    from saltbox_core.masters.exceptions import MasterServiceException
     from saltbox_core.masters.schemas.configuration import ConfigurationUpdate, MasterConfigurationView
     from saltbox_core.masters.services.configuration import compare_snapshots, parameters
     from saltbox_core.masters.services.configuration_operations import build_changes, confirmed_values
@@ -422,11 +433,11 @@ def test_custom_configuration_lifecycle():
         ('x', 'NaN'),
         ('worker_pools', '{}'),
     ]:
-        with pytest.raises(HTTPException) as error:
+        with pytest.raises(MasterServiceException) as error:
             build_changes(view, request(name, value))
         assert error.value.status_code == 422
     view.catalog = None
-    with pytest.raises(HTTPException):
+    with pytest.raises(MasterServiceException):
         build_changes(view, request('notes', 'true'))
 
 
@@ -485,15 +496,13 @@ def test_additional_credentials_rejected(value):
 async def test_silent_controller_stops_polling_without_resending(controller, mocker, result):
     from uuid import uuid4
 
-    from fastapi import HTTPException
-
-    from saltbox_bridge_messages.configuration_command import ConfigurationReceipt
+    from saltbox_bridge_messages import BridgeConfigurationCommandResponse
+    from saltbox_core.masters.exceptions import MasterServiceException
     from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
     from saltbox_core.masters.services import configuration_operations as control
 
     service, master = controller
     await service.record_configuration(master, 1, snapshot(), None)
-    mocker.patch.object(control, 'controller_key', return_value=bytes(32))
     request = ConfigurationUpdate.model_validate(
         {
             'operation_id': uuid4(),
@@ -505,9 +514,10 @@ async def test_silent_controller_stops_polling_without_resending(controller, moc
     exchange = mocker.patch.object(
         control,
         'exchange',
+        side_effect=control.TimeoutResponseToMasterException() if result is None else None,
         return_value=None
         if result is None
-        else ConfigurationReceipt(
+        else BridgeConfigurationCommandResponse(
             master=master.master_id,
             operation_id=request.operation_id,
             nonce=uuid4(),
@@ -524,7 +534,7 @@ async def test_silent_controller_stops_polling_without_resending(controller, moc
     view = await service.get_configuration(master.master_id)
     assert view.operation.result == 'unconfirmed' and view.error == 'unavailable'
     request.operation_id = uuid4()
-    with pytest.raises(HTTPException) as stale:
+    with pytest.raises(MasterServiceException) as stale:
         await operations.submit(master.master_id, request, 'alice')
     assert stale.value.status_code == 409
     await service.record_configuration(master, 2**60, snapshot(), None)
@@ -532,23 +542,111 @@ async def test_silent_controller_stops_polling_without_resending(controller, moc
 
 
 @pytest.mark.asyncio
-async def test_recovery_access_only_for_admin_and_unreadable_state(controller, mocker):
+async def test_configuration_access(controller):
     from saltbox_core.masters.routers import configuration as routes
 
     service, master = controller
     await service.record_configuration(master, 1, snapshot(), None)
-    mocker.patch.object(routes, 'controller_key', return_value=bytes(32))
-    for sequence, (error, role, allowed) in enumerate(
-        [
-            ('read_failed', 'saltbox_admin', True),
-            ('invalid_configuration', 'saltbox_admin', True),
-            ('unavailable', 'saltbox_admin', False),
-            ('read_failed', 'masters_admin', False),
-        ],
-        2,
-    ):
-        await service.record_configuration(master, sequence, None, error)
+    for role, allowed in [('masters_admin', False), ('saltbox_admin', True)]:
         view = await service.get_configuration(master.master_id)
-        view.can_rollback = True
-        routes.with_access(view, master.master_id, SimpleNamespace(headers={'x-user-roles': role}))
-        assert view.can_rollback is allowed and not view.editable
+        assert routes.with_access(view, SimpleNamespace(headers={'x-user-roles': role})).editable is allowed
+    await service.record_configuration(master, 2, snapshot().model_copy(update={'write_protocol': None}), None)
+    assert not (await service.get_configuration(master.master_id)).editable
+    await service.record_configuration(master, 3, None, 'read_failed')
+    assert not (await service.get_configuration(master.master_id)).editable
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', ['timeout', 'transport', 'invalid_response', 'internal'])
+async def test_failure_diagnostics(controller, mocker, reason):
+    from uuid import uuid4
+
+    from redis.exceptions import RedisError
+
+    from saltbox_core.masters.exceptions import ConfigurationExchangeException, TimeoutResponseToMasterException
+    from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
+    from saltbox_core.masters.services import configuration_operations as control
+
+    failures = {
+        'timeout': TimeoutResponseToMasterException(),
+        'transport': RedisError(),
+        'invalid_response': ConfigurationExchangeException(),
+        'internal': RuntimeError(),
+    }
+    service, master = controller
+    await service.record_configuration(master, 1, snapshot(), None)
+    mocker.patch.object(control, 'exchange', side_effect=failures[reason])
+    request = ConfigurationUpdate(operation_id=uuid4(), revision=1, action='apply', changes=[])
+    view = await control.ConfigurationOperations(service).submit(master.master_id, request, 'alice')
+    assert view.operation.reason == reason
+    assert view.operation.result == 'unknown'
+
+
+@pytest.mark.asyncio
+async def test_external_file_change_invalidates_open_form(controller, mocker):
+    from uuid import uuid4
+
+    from saltbox_core.masters.exceptions import ConfigurationConflictException
+    from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
+    from saltbox_core.masters.services import configuration_operations as control
+
+    service, master = controller
+    await service.record_configuration(master, 1, snapshot().model_copy(update={'source_revision': 'a' * 64}), None)
+    form = await service.get_configuration(master.master_id)
+    await service.record_configuration(master, 2, snapshot().model_copy(update={'source_revision': 'b' * 64}), None)
+    current = await service.get_configuration(master.master_id)
+    assert current.revision == form.revision
+    assert current.edit_token != form.edit_token
+    send = mocker.patch.object(control, 'exchange')
+    update = ConfigurationUpdate.model_validate(
+        {
+            'operation_id': uuid4(),
+            'revision': form.revision,
+            'edit_token': form.edit_token,
+            'action': 'save',
+            'changes': [{'section': 'salt', 'name': 'loop_interval', 'value': 120}],
+        }
+    )
+    for token in (None, form.edit_token):
+        with pytest.raises(ConfigurationConflictException):
+            await control.ConfigurationOperations(service).submit(
+                master.master_id, update.model_copy(update={'edit_token': token}), 'admin'
+            )
+    send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_reject_keeps_missed_deadline(controller, mocked_db, mocker):
+    from datetime import UTC, datetime, timedelta
+
+    service, master = controller
+    due = datetime(2026, 1, 1, tzinfo=UTC)
+    mocker.patch('saltbox_core.masters.services.master_service.utc_now', return_value=due + timedelta(minutes=4))
+    await mocked_db['master'].update_one({'_id': master.id}, {'$set': {'ping_due': due, 'availability': 'available'}})
+    periods = mocked_db['availability_periods']
+    await periods.insert_one(
+        {
+            'kind': 'master',
+            'subject_id': master.id,
+            'master_id': master.master_id,
+            'status': 'available',
+            'started_at': due - timedelta(minutes=1),
+            'ended_at': None,
+        }
+    )
+    await service.reject(master.id)
+    period = await periods.find_one({'subject_id': master.id})
+    assert period['ended_at'].replace(tzinfo=UTC) == due
+
+
+@pytest.mark.asyncio
+async def test_confirmed_restart_invalidates_tcp_observations(controller, mocker):
+    service, master = controller
+    pause = mocker.patch('saltbox_core.masters.services.master_service.pause_observations')
+    current = snapshot()
+    current.running.salt.update(transport='tcp', presence_events=True)
+    await service.record_configuration(master, 1, current, None)
+    await service.record_configuration(master, 2, current, None, result='saved')
+    pause.assert_not_awaited()
+    await service.record_configuration(master, 3, current, None, result='applied')
+    pause.assert_awaited_once()

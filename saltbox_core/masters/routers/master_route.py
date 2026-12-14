@@ -12,12 +12,10 @@ from saltbox_core.masters.schemas.master_schemas import (
     MasterViewSchema,
 )
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
-from saltbox_core.monitoring.controllers import missed_at
-from saltbox_core.monitoring.periods import History, PeriodRepository, Window, history_window
+from saltbox_core.monitoring.periods import History, Window, history_window
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
-from saltbox_sdk.utilities.helpers import utc_now
 
 router = APIRouter(prefix='/masters', tags=['Masters'])
 router.include_router(configuration_router)
@@ -63,12 +61,7 @@ async def master_availability_periods(
     window: Annotated[Window, Depends(history_window)],
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> History:
-    master = await master_service.get_by_master_id(master_id)
-    collection = master_service.repo.collection
-    row = await collection.find_one({'_id': master.id}, {'ping_started': 1, 'ping_due': 1, 'ping_retry': 1})
-    return await PeriodRepository(collection.database).history(
-        'master', master.id, window, missed_at(row or {}, utc_now())
-    )
+    return await master_service.availability_history(master_id, window)
 
 
 @router.get(

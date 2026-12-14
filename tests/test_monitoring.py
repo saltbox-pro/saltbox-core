@@ -2,12 +2,12 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
-from fastapi import HTTPException
 
 from saltbox_core.monitoring import controllers, presence
 from saltbox_core.monitoring.controllers import decide, missed_at
 from saltbox_core.monitoring.periods import Window, history_window, timeline
 from saltbox_core.monitoring.presence import Observation, observation_policy
+from saltbox_sdk.exceptions import SaltBoxValidationException
 
 START = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -108,7 +108,7 @@ def test_history_clipping_merging_and_expiry():
 
 @pytest.mark.parametrize(('start', 'end'), [(0, 0), (1, 0), (0, 31 * 86400)])
 def test_bad_windows(start, end):
-    with pytest.raises(HTTPException) as exc:
+    with pytest.raises(SaltBoxValidationException) as exc:
         history_window(at(start), at(end))
     assert exc.value.status_code == 422
 
@@ -169,7 +169,7 @@ async def test_concurrent_ping_and_late_result(database, mocker):
 def test_future_window_and_server_cutoff(mocker):
     mocker.patch('saltbox_core.monitoring.periods.utc_now', return_value=at(10))
     assert history_window(START, at(20)).end == at(10)
-    with pytest.raises(HTTPException):
+    with pytest.raises(SaltBoxValidationException):
         history_window(at(11), at(20))
 
 
@@ -219,3 +219,54 @@ def test_largest_editable_interval_has_a_valid_deadline():
     opts = {'transport': 'zeromq', 'presence_events': True, 'minion_data_cache': True, 'loop_interval': maximum}
     assert maximum == 2**31 - 1
     assert observation_policy(opts, START) == (True, at(2.5 * maximum))
+
+
+@pytest.mark.asyncio
+async def test_lookup_past_options_in_transaction(database, mocker):
+    session = object()
+    find = mocker.patch.object(
+        database['master_configuration_history'],
+        'find_one',
+        return_value={'snapshot': {'running': {'salt': {'loop_interval': 75}}}},
+    )
+    master = {'_id': 'controller', 'configuration': {'confirmed_at': at(75)}}
+    assert await presence.options_at(database, master, at(20), session) == {'loop_interval': 75}
+    assert find.await_args.kwargs['session'] is session
+    assert find.await_args.args[0] == {'controller_id': 'controller', 'confirmed_at': {'$lte': at(20)}}
+
+
+@pytest.mark.asyncio
+async def test_dispatch_and_expiry_are_independent(mocker):
+    from saltbox_core.monitoring import tiq_tasks as tasks
+    from saltbox_core.tkq import queue_default
+    from saltbox_sdk.utilities.taskiq import TaskAlreadyRunningException
+
+    for job, interval in ((tasks.dispatch_controller_checks, 1), (tasks.expire_client_observations, 5)):
+        assert job.labels['schedule'] == [{'interval': interval, 'labels': {'queue_name': queue_default.name}}]
+    assert tasks.check_controller.labels['unique_kwargs'] == ['name']
+    enqueue = mocker.patch.object(tasks.check_controller, 'kiq', side_effect=[TaskAlreadyRunningException(), None])
+    masters = SimpleNamespace(due_controllers=mocker.AsyncMock(return_value=['busy', 'other']))
+    await tasks.dispatch_controller_checks(service=masters)
+    assert [call.args for call in enqueue.await_args_list] == [('busy',), ('other',)]
+    clients = SimpleNamespace(expire_observations=mocker.AsyncMock())
+    await tasks.expire_client_observations(service=clients)
+    clients.expire_observations.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('delay', [8, 15, 16])
+async def test_late_delivery_respects_reconnect_window(database, delay):
+    options = {'transport': 'tcp', 'presence_events': True}
+    config = {'confirmed_at': START, 'snapshot': {'running': {'salt': options}}}
+    await database.master.insert_one({'master_id': 'a', 'status': 'accepted', 'configuration': config})
+    await database.minions.insert_one({'master': 'a', 'minion_id': 'm'})
+    await presence.observe(database, 'a', at(1), ['m'])
+    await presence.observe(database, 'a', at(10), [], lost=['m'])
+    await presence.expire(database)
+    assert (await database.minions.find_one({'minion_id': 'm'}))['presence_status'] == 'offline'
+    for _ in range(2):
+        await presence.observe(database, 'a', at(10 + delay), ['m'])
+    periods = list(database['availability_periods'].collection.find().sort('started_at', 1))
+    assert [p['status'] for p in periods] == (['online'] if delay < 15 else ['online', 'offline', 'online'])
+    assert periods[0]['started_at'].replace(tzinfo=UTC) == at(1)
+    assert periods[-1]['ended_at'] is None

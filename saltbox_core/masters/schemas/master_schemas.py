@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from saltbox_bridge_messages import MasterStatus, MasterSyncStatus, SshPubKeyModel
-from saltbox_core.monitoring.controllers import missed_at
+from saltbox_core.monitoring.timing import missed_at
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime

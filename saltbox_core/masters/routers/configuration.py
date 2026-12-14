@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationChange,
@@ -11,13 +11,12 @@ from saltbox_core.masters.schemas.configuration import (
 from saltbox_core.masters.schemas.master_schemas import MastersActions
 from saltbox_core.masters.services.configuration_operations import (
     ACTIVE,
-    RECOVERABLE,
     ConfigurationOperations,
-    controller_key,
 )
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
+from saltbox_sdk.exceptions import PermissionDeniedException
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user
 
 router = APIRouter(prefix='/{master_id}/configuration')
@@ -29,21 +28,14 @@ def is_admin(request: Request) -> bool:
     return 'saltbox_admin' in request.headers.get('x-user-roles', '').split(',')
 
 
-def with_access(view: MasterConfigurationView, master_id: str, request: Request) -> MasterConfigurationView:
-    allowed = (
-        is_admin(request)
-        and bool(controller_key(master_id))
-        and bool(view.revision)
-        and not (view.operation and view.operation.result in ACTIVE)
-    )
-    view.editable = allowed and not (view.error or view.stale)
-    view.can_rollback = view.can_rollback and (view.editable or (allowed and view.error in RECOVERABLE))
+def with_access(view: MasterConfigurationView, request: Request) -> MasterConfigurationView:
+    view.editable = view.editable and is_admin(request) and not (view.operation and view.operation.result in ACTIVE)
     return view
 
 
 @router.get('', operation_id='master_configuration_get', openapi_extra=read_access)
 async def get_configuration(master_id: str, service: Service, request: Request) -> MasterConfigurationView:
-    return with_access(await service.get_configuration(master_id), master_id, request)
+    return with_access(await service.get_configuration(master_id), request)
 
 
 @router.post('/refresh', operation_id='master_configuration_refresh', openapi_extra=read_access)
@@ -67,10 +59,10 @@ async def update_configuration(
     user: Annotated[UserShort, Depends(get_current_user)],
 ) -> MasterConfigurationView:
     if not is_admin(request):
-        raise HTTPException(403, 'Configuration permission required')
+        raise PermissionDeniedException()
     name = user.model_dump()['name'] if user.name != 'Anonymous' else None
     view = await ConfigurationOperations(service).submit(master_id, body, user.sub, name)
-    return with_access(view, master_id, request)
+    return with_access(view, request)
 
 
 @router.get('/history', operation_id='master_configuration_history', openapi_extra=read_access)

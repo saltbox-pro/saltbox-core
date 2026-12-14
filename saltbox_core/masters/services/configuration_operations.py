@@ -1,29 +1,38 @@
 from __future__ import annotations
 
-import re
 from datetime import timedelta
-from pathlib import Path
 from time import time, time_ns
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from fastapi import HTTPException
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 
-from saltbox_bridge_messages import MasterStatus
-from saltbox_bridge_messages.additional_options import decode_value, public_name, value_kind
-from saltbox_bridge_messages.configuration import ConfigurationValues, ControllerConfiguration
-from saltbox_bridge_messages.configuration_command import (
+from saltbox_bridge_messages import (
     Action,
-    ConfigurationCommand,
-    ConfigurationReceipt,
+    BridgeConfigurationCommandResponse,
+    ConfigurationValues,
+    ControllerConfiguration,
+    CoreConfigurationCommandRequest,
+    MasterStatus,
+    decode_value,
     fingerprint,
+    public_name,
+    value_kind,
+)
+from saltbox_core.config import logger
+from saltbox_core.masters.exceptions import (
+    ConfigurationConflictException,
+    ConfigurationExchangeException,
+    InvalidConfigurationException,
+    TimeoutResponseToMasterException,
 )
 from saltbox_core.masters.repositories.configuration import ConfigurationOperationRepository
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationUpdate,
     MasterConfigurationProjection,
     MasterConfigurationView,
+    OperationReason,
     OperationRecord,
     OperationStatus,
 )
@@ -38,38 +47,29 @@ if TYPE_CHECKING:
     from saltbox_core.masters.services.master_service import MasterService
 
 ACTIVE = ('sending', 'restarting', 'unknown')
-# Allow for the supervisor's startup timeout, child shutdown and reconnect.
 CONFIRMATION_TIMEOUT = timedelta(minutes=3)
-RECOVERABLE = ('read_failed', 'invalid_configuration')
-KEYS = Path('/run/saltbox-configuration')
-
-
-def controller_key(master_id: str) -> bytes | None:
-    if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,199}', master_id):
-        return None
-    try:
-        key = (KEYS / f'{master_id}.key').read_bytes()
-    except OSError:
-        return None
-    return key if len(key) == 32 else None
 
 
 def validate_custom(view: MasterConfigurationView, name: str, value: Any, exists: bool) -> None:
     if view.catalog is None or not public_name(name):
-        raise HTTPException(422, 'Unavailable option')
+        msg = 'Unavailable option'
+        raise InvalidConfigurationException(msg)
     if value is None and exists:
         return
     if not isinstance(value, str):
-        raise HTTPException(422, 'Expected JSON value')
+        msg = 'Expected JSON value'
+        raise InvalidConfigurationException(msg)
     try:
         decoded = decode_value(value)
         if name == 'worker_pools' and not decoded:
             raise ValueError
         kind = value_kind(decoded)
     except ValueError:
-        raise HTTPException(422, 'Invalid additional option') from None
+        msg = 'Invalid additional option'
+        raise InvalidConfigurationException(msg) from None
     if name in view.catalog and kind not in view.catalog[name].kinds:
-        raise HTTPException(422, 'Unexpected option type')
+        msg = 'Unexpected option type'
+        raise InvalidConfigurationException(msg)
 
 
 def validate_edits(
@@ -80,20 +80,24 @@ def validate_edits(
         row = rows.get((change.section, change.name))
         if change.custom:
             if change.section != 'salt' or (row and row.kind != 'custom') or change.name in changes['custom']:
-                raise HTTPException(422, 'Invalid or duplicate option')
+                msg = 'Invalid or duplicate option'
+                raise InvalidConfigurationException(msg)
             validate_custom(view, change.name, change.value, row is not None and 'saved' in row.values)
             changes['custom'][change.name] = change.value
             continue
         if row is None or row.kind == 'custom' or change.name in changes[change.section]:
-            raise HTTPException(422, 'Unknown or duplicate parameter')
+            msg = 'Unknown or duplicate parameter'
+            raise InvalidConfigurationException(msg)
         value = change.value
         # Salt accepts fractional intervals in existing files but truncates them in Maintenance.
         if row.kind == 'integer' and value is not None and type(value) is not int:
-            raise HTTPException(422, 'Expected integer')
+            msg = 'Expected integer'
+            raise InvalidConfigurationException(msg)
         if isinstance(value, (int, float)) and (
             (row.minimum is not None and value < row.minimum) or (row.maximum is not None and value > row.maximum)
         ):
-            raise HTTPException(422, 'Invalid parameter range')
+            msg = 'Invalid parameter range'
+            raise InvalidConfigurationException(msg)
         changes[change.section][change.name] = value
 
 
@@ -102,34 +106,34 @@ def build_changes(view: MasterConfigurationView, body: ConfigurationUpdate) -> C
     if body.action in {'save', 'save_apply'}:
         validate_edits(view, body, changes)
     if body.action not in {'save', 'save_apply'} and body.changes:
-        raise HTTPException(422, 'Unexpected changes')
-    if body.action not in {'apply', 'rollback'} and not any(changes.values()):
-        raise HTTPException(422, 'Empty change set')
+        msg = 'Unexpected changes'
+        raise InvalidConfigurationException(msg)
+    if body.action != 'apply' and not any(changes.values()):
+        msg = 'Empty change set'
+        raise InvalidConfigurationException(msg)
     if body.action == 'apply' and not any(row.pending for row in view.parameters):
-        raise HTTPException(409, 'No applicable configuration')
+        msg = 'No applicable configuration'
+        raise ConfigurationConflictException(msg)
     try:
         options = ConfigurationValues.model_validate(changes)
         saved = {row.name: row.values.get('saved') for row in view.parameters if row.section == 'salt'}
         saved.update(changes['salt'])
-        if ('publish_port' in options.salt or 'ret_port' in options.salt) and saved.get('publish_port') == saved.get(
-            'ret_port'
-        ):
-            raise HTTPException(422, 'Conflicting ports')
+        if saved.get('publish_port') is not None and saved['publish_port'] == saved.get('ret_port'):
+            msg = 'Conflicting ports'
+            raise InvalidConfigurationException(msg)
         return options
     except ValidationError:
-        raise HTTPException(422, 'Invalid configuration') from None
+        msg = 'Invalid configuration'
+        raise InvalidConfigurationException(msg) from None
 
 
 async def exchange(
     master_id: str, record: OperationRecord, action: Action, expected: str
-) -> ConfigurationReceipt | None:
+) -> BridgeConfigurationCommandResponse:
     from saltbox_core.event_bus.redis.app import get_faststream_broker
     from saltbox_core.event_bus.redis.masters_bus import send_message_and_wait_response_to_master
 
-    key = controller_key(master_id)
-    if not key:
-        return None
-    command = ConfigurationCommand(
+    command = CoreConfigurationCommandRequest(
         master=master_id,
         operation_id=UUID(record.operation_id),
         nonce=uuid4(),
@@ -138,21 +142,15 @@ async def exchange(
         changes=record.changes,
         action=action,
     )
-    command.sign(key)
     try:
         raw = await send_message_and_wait_response_to_master(
             command, 'configuration_command', broker=get_faststream_broker(), response_timeout=6
         )
-        receipt = ConfigurationReceipt.model_validate(raw)
-    except Exception:
-        return None
-    if (
-        receipt.master != master_id
-        or receipt.operation_id != command.operation_id
-        or receipt.nonce != command.nonce
-        or not receipt.verified(key)
-    ):
-        return None
+        receipt = BridgeConfigurationCommandResponse.model_validate(raw)
+    except (ValueError, TypeError) as exc:
+        raise ConfigurationExchangeException() from exc
+    if receipt.master != master_id or receipt.operation_id != command.operation_id or receipt.nonce != command.nonce:
+        raise ConfigurationExchangeException()
     return receipt
 
 
@@ -174,7 +172,7 @@ def confirmed_values(record: OperationRecord, snapshot: ControllerConfiguration,
 
 
 class ConfigurationOperations:
-    def __init__(self, service: MasterService):
+    def __init__(self, service: MasterService) -> None:
         self.service = service
         self.journal = ConfigurationOperationRepository(service.repo.collection.database)
 
@@ -182,8 +180,6 @@ class ConfigurationOperations:
         self, master_id: str, body: ConfigurationUpdate, actor: str, actor_name: str | None = None
     ) -> MasterConfigurationView:
         master = await self.service.get_accepted_by_master_id(master_id)
-        if not controller_key(master_id):
-            raise HTTPException(403, 'Configuration control disabled')
         current = await self.service.repo.get(master.id, projection_model=MasterConfigurationProjection)
         view = configuration_view(current)
         uid = str(body.operation_id)
@@ -191,16 +187,16 @@ class ConfigurationOperations:
         if await self.journal.exists(lookup):
             existing = await self.journal.get(lookup)
             if existing.actor != actor or existing.request_hash != fingerprint(body):
-                raise HTTPException(409, 'Operation already exists')
+                msg = 'Operation already exists'
+                raise ConfigurationConflictException(msg)
             return await self.service.get_configuration(master_id)
         state = current.configuration
-        if not state or not state.snapshot or state.revision != body.revision:
-            raise HTTPException(409, 'Stale configuration')
-        recovery = body.action == 'rollback' and state.error in RECOVERABLE
-        if recovery and not (await self.service.get_configuration(master_id)).can_rollback:
-            raise HTTPException(409, 'No confirmed configuration to restore')
-        if not recovery and (state.error or view.stale):
-            raise HTTPException(409, 'Stale configuration')
+        if not state or not state.snapshot or state.revision != body.revision or view.edit_token != body.edit_token:
+            msg = 'Stale configuration'
+            raise ConfigurationConflictException(msg)
+        if state.error or view.stale or not view.editable:
+            msg = 'Stale or incompatible configuration'
+            raise ConfigurationConflictException(msg)
         changes = build_changes(view, body)
         status = OperationStatus(
             operation_id=uid, actor=actor, action=body.action, requested_at=utc_now(), result='sending'
@@ -220,6 +216,7 @@ class ConfigurationOperations:
                 '_id': master.id,
                 'status': MasterStatus.ACCEPTED,
                 'configuration.revision': body.revision,
+                'configuration.snapshot.source_revision': body.edit_token,
                 'configuration.error': state.error,
                 'configuration_operation.result': {'$nin': list(ACTIVE)},
             }
@@ -229,8 +226,9 @@ class ConfigurationOperations:
         try:
             await transact(reserve)
         except (ObjectNotFoundException, ObjectUpdateException):
-            raise HTTPException(409, 'Concurrent configuration change') from None
-        expected = 'recover-unreadable' if recovery else fingerprint(state.snapshot)
+            msg = 'Concurrent configuration change'
+            raise ConfigurationConflictException(msg) from None
+        expected = fingerprint(state.snapshot)
         await self.dispatch(master, record, body.action, expected)
         return await self.service.get_configuration(master_id)
 
@@ -243,15 +241,37 @@ class ConfigurationOperations:
         await self.dispatch(master, record, 'status', '')
         return True
 
+    @staticmethod
+    async def send(
+        master: MasterModel, record: OperationRecord, action: Action, expected: str
+    ) -> tuple[BridgeConfigurationCommandResponse | None, OperationReason | None]:
+        reason: OperationReason
+        try:
+            reply = await exchange(master.master_id, record, action, expected)
+            return reply, record.reason if reply.result == 'unknown' else None
+        except TimeoutResponseToMasterException:
+            reason = 'timeout'
+        except (RedisError, OSError):
+            reason = 'transport'
+        except ConfigurationExchangeException:
+            reason = 'invalid_response'
+        except Exception:
+            reason = 'internal'
+            logger.exception(
+                'Unexpected configuration exchange failure on %s for %s', master.master_id, record.operation_id
+            )
+        logger.warning('Controller %s configuration operation %s: %s', master.master_id, record.operation_id, reason)
+        return None, reason
+
     async def dispatch(self, master: MasterModel, record: OperationRecord, action: Action, expected: str) -> None:
         requested = time_ns() // 1000
-        reply = await exchange(master.master_id, record, action, expected)
+        reply, reason = await self.send(master, record, action, expected)
         snapshot = reply.snapshot if reply else None
         result = await self.verify_result(record, reply)
         if snapshot:
             # The first receipt of a restart confirms the saved values only.
             outcome = 'saved' if result == 'restarting' else result
-            if outcome in {'saved', 'applied', 'rolled_back'}:
+            if outcome in {'saved', 'applied'}:
                 await self.service.record_configuration(
                     master, requested, snapshot, None, actor=record.actor_name or record.actor, result=outcome
                 )
@@ -270,8 +290,9 @@ class ConfigurationOperations:
             }
             status = OperationStatus.model_validate(record, from_attributes=True)
             status.result = result
+            status.reason = reason
             await self.service.repo.update(query, {'configuration_operation': status.model_dump()}, session=tx.session)
-            await self.journal.update(record.id, {'result': result}, session=tx.session)
+            await self.journal.update(record.id, {'result': result, 'reason': reason}, session=tx.session)
 
         try:
             await transact(finish)
@@ -279,7 +300,7 @@ class ConfigurationOperations:
             # Another status poll already recorded the terminal result.
             return
 
-    async def verify_result(self, record: OperationRecord, reply: ConfigurationReceipt | None) -> str:
+    async def verify_result(self, record: OperationRecord, reply: BridgeConfigurationCommandResponse | None) -> str:
         if not reply or reply.result in {'unknown', 'restarting'}:
             if utc_now() - record.requested_at >= CONFIRMATION_TIMEOUT:
                 return 'unconfirmed'

@@ -115,7 +115,6 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
 
         jid: str = match.group('jid')
         mid: str = match.group('mid')
-        await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
         return_data = data.pop('return')
 
         is_new_return, job_return = await self._update_job_return(
@@ -131,6 +130,12 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
         await self._refresh_broken_pillar(master_id=master_id, mid=mid, return_data=return_data)
 
         await self._process_return(job_return=job_return, is_new_return=is_new_return)
+
+        try:
+            await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
+        except Exception:
+            # Do not replay an already processed job when only monitoring failed.
+            logger.exception('Could not record presence for job %s on controller %s', jid, master_id)
 
         raise StopProcessing()
 

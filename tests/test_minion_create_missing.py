@@ -293,3 +293,25 @@ async def test_other_returns_do_not_refresh_pillar(services, return_data):
 
     job_service.get_minion_ids_with_active_jobs.assert_not_awaited()
     job_service.create.assert_not_awaited()
+
+
+async def test_presence_failure_preserves_job_return(services, mocker):
+    from types import SimpleNamespace
+
+    minions, jobs = services
+    handler = _job_return_handler(minions, jobs)
+    minions.process_presence = mocker.AsyncMock(side_effect=RuntimeError('presence write failed'))
+    jobs.update_status = mocker.AsyncMock()
+    update = mocker.patch.object(handler, '_update_job_return', return_value=(True, mocker.Mock()))
+    processed = mocker.patch.object(handler, '_process_return')
+    with pytest.raises(StopProcessing):
+        await handler.process(
+            _match(handler, 'salt/job/20260101000000000001/ret/m'),
+            'salt',
+            {'stamp': datetime.now(UTC), 'return': True},
+            SimpleNamespace(source=None),
+        )
+    update.assert_awaited_once()
+    jobs.update_status.assert_awaited_once()
+    processed.assert_awaited_once()
+    minions.process_presence.assert_awaited_once()

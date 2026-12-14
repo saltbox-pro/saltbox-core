@@ -22,7 +22,7 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
-from saltbox_core.monitoring.periods import History, PeriodRepository, Window, history_window
+from saltbox_core.monitoring.periods import History, Window, history_window
 from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
 from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
@@ -188,10 +188,7 @@ async def minion_activity_periods(
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> History:
     collection = await collection_service.get_by_slug(collection_slug)
-    await minion_service.get_in_collection(mid, collection, projection_model=EmptyModel)
-    db = minion_service.repo.collection.database
-    row = await db.minions.find_one({'_id': mid}, {'presence_expires': 1})
-    return await PeriodRepository(db).history('minion', mid, window, (row or {}).get('presence_expires'))
+    return await minion_service.activity_history(mid, collection, window)
 
 
 @router.get(
