@@ -43,7 +43,14 @@ def editor_fields(section: str, name: str) -> dict[str, Any]:
     maximum = min(rule.get('maximum', 2**53 - 1), 2**53 - 1) if rule['type'] == 'integer' else None
     if name == 'loop_interval':
         maximum = MAX_LOOP_INTERVAL
-    if name in {'loop_interval', 'worker_threads', 'runner_batch_size', 'max_count_of_gather_minions'}:
+    if name in {
+        'loop_interval',
+        'worker_threads',
+        'runner_batch_size',
+        'max_count_of_gather_minions',
+        'file_buffer_size',
+        'max_event_size',
+    }:
         minimum = 1
     return {
         'kind': rule['type'],
@@ -52,6 +59,15 @@ def editor_fields(section: str, name: str) -> dict[str, Any]:
         'minimum': minimum,
         'maximum': maximum,
     }
+
+
+def effective_saved(snapshot: ControllerConfiguration, section: str, name: str) -> Any:
+    saved = getattr(snapshot.saved, section)
+    value = saved[name]
+    # Salt inherits the general log level when no separate file level is set.
+    if section == 'salt' and name == 'log_level_logfile' and value is None:
+        return saved.get('log_level')
+    return value
 
 
 def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter]:
@@ -69,9 +85,31 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
                         **({'running': running[name]} if name in running else {}),
                         **({'saved': saved[name]} if name in saved else {}),
                     },
-                    pending=name in running and name in saved and running[name] != saved[name],
+                    pending=name in running
+                    and name in saved
+                    and running[name] != effective_saved(snapshot, section, name)
+                    and running[name] != saved[name],
                 )
             )
+    for name in sorted(snapshot.running.custom.keys() | snapshot.saved.custom.keys()):
+        custom: dict[Literal['running', 'saved'], bool | int | float | str | None] = {}
+        for source in SOURCES:
+            entries = getattr(snapshot, source).custom
+            if name in entries:
+                custom[source] = entries[name]
+        result.append(
+            ConfigurationParameter(
+                section='salt',
+                name=name,
+                kind='custom',
+                values=custom,
+                pending=custom.get('running') != custom.get('saved'),
+                nullable=True,
+                minimum=None,
+                maximum=None,
+                options=[],
+            )
+        )
     return result
 
 
@@ -80,6 +118,7 @@ def configuration_view(master: MasterConfigurationProjection) -> MasterConfigura
     snapshot = state.snapshot if state else None
     confirmed = state.confirmed_at if state else None
     return MasterConfigurationView(
+        catalog=snapshot.catalog if snapshot else None,
         operation=master.configuration_operation,
         revision=state.revision if state else 0,
         checked_at=state.checked_at if state else None,
@@ -119,6 +158,22 @@ def compare_snapshots(before: ControllerConfiguration, after: ControllerConfigur
                         values={
                             **({'before': old[name]} if name in old else {}),
                             **({'after': new[name]} if name in new else {}),
+                        },
+                    )
+                )
+    for source in SOURCES:
+        previous = getattr(before, source).custom
+        current = getattr(after, source).custom
+        for name in sorted(previous.keys() | current.keys()):
+            if previous.get(name) != current.get(name):
+                changes.append(
+                    ConfigurationChange(
+                        section='salt',
+                        name=name,
+                        source=source,
+                        values={
+                            **({'before': previous[name]} if name in previous else {}),
+                            **({'after': current[name]} if name in current else {}),
                         },
                     )
                 )

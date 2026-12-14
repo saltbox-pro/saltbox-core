@@ -45,7 +45,7 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             view.can_rollback = await journal.exists(
                 {
                     'controller_id': master.id,
-                    'action': {'$in': ['save', 'save_apply', 'restore']},
+                    'action': {'$in': ['save', 'save_apply', 'rollback']},
                     'result': {'$in': ['saved', 'applied']},
                 }
             )
@@ -67,6 +67,8 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             ConfigurationRevisionInfo(
                 revision=version.revision,
                 confirmed_at=version.confirmed_at,
+                actor=version.actor,
+                result=version.result,
                 changes=compare_snapshots(versions[index + 1].snapshot, version.snapshot)
                 if index + 1 < len(versions)
                 else [],
@@ -124,6 +126,9 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         request_time_us: int,
         snapshot: ControllerConfiguration | None,
         error: ConfigurationError | None,
+        *,
+        actor: str | None = None,
+        result: str | None = None,
     ) -> None:
         checked_at = utc_now()
         history = ConfigurationHistoryRepository(self.repo.collection.database)
@@ -155,6 +160,8 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
                         'controller_id': master.id,
                         'revision': state.revision,
                         'confirmed_at': checked_at,
+                        'actor': actor,
+                        'result': result,
                         'snapshot': snapshot.model_dump(),
                     },
                     session=tx.session,

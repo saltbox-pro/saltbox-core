@@ -9,7 +9,12 @@ from saltbox_core.masters.schemas.configuration import (
     MasterConfigurationView,
 )
 from saltbox_core.masters.schemas.master_schemas import MastersActions
-from saltbox_core.masters.services.configuration_operations import ACTIVE, ConfigurationOperations, controller_key
+from saltbox_core.masters.services.configuration_operations import (
+    ACTIVE,
+    RECOVERABLE,
+    ConfigurationOperations,
+    controller_key,
+)
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
@@ -25,11 +30,14 @@ def is_admin(request: Request) -> bool:
 
 
 def with_access(view: MasterConfigurationView, master_id: str, request: Request) -> MasterConfigurationView:
-    view.editable = (
+    allowed = (
         is_admin(request)
         and bool(controller_key(master_id))
-        and not (view.error or view.stale or not view.revision or (view.operation and view.operation.result in ACTIVE))
+        and bool(view.revision)
+        and not (view.operation and view.operation.result in ACTIVE)
     )
+    view.editable = allowed and not (view.error or view.stale)
+    view.can_rollback = view.can_rollback and (view.editable or (allowed and view.error in RECOVERABLE))
     return view
 
 
@@ -60,7 +68,8 @@ async def update_configuration(
 ) -> MasterConfigurationView:
     if not is_admin(request):
         raise HTTPException(403, 'Configuration permission required')
-    view = await ConfigurationOperations(service).submit(master_id, body, user.sub)
+    name = user.model_dump()['name'] if user.name != 'Anonymous' else None
+    view = await ConfigurationOperations(service).submit(master_id, body, user.sub, name)
     return with_access(view, master_id, request)
 
 

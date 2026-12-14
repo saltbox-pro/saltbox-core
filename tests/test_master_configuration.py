@@ -317,6 +317,10 @@ async def test_configuration_submission_and_duplicate(controller, mocker):
     exchange.assert_awaited_once()
     record = await operations.journal.get({'operation_id': str(request.operation_id)})
     assert record.actor == 'alice' and record.result == 'saved'
+    history = await service.configuration_history(master.master_id, 0, 10)
+    latest, original = history.data
+    assert (latest.actor, latest.result) == ('alice', 'saved')
+    assert original.actor is None and original.result is None
     with pytest.raises(HTTPException) as conflict:
         await operations.submit(master.master_id, request, 'bob')
     assert conflict.value.status_code == 409
@@ -362,3 +366,189 @@ def test_bad_parameter(field, value):
     with pytest.raises(HTTPException) as err:
         build_changes(SimpleNamespace(parameters=parameters(snapshot())), body)
     assert err.value.status_code == 422
+
+
+def test_custom_configuration_lifecycle():
+    from types import SimpleNamespace
+    from uuid import uuid4
+
+    from fastapi import HTTPException
+
+    from saltbox_bridge_messages.configuration import OptionHint
+    from saltbox_core.masters.schemas.configuration import ConfigurationUpdate, MasterConfigurationView
+    from saltbox_core.masters.services.configuration import compare_snapshots, parameters
+    from saltbox_core.masters.services.configuration_operations import build_changes, confirmed_values
+
+    first = snapshot()
+    first.catalog = {'feature_switch': OptionHint(kinds=['boolean'])}
+    first.running.bridge['expire'] = 0
+    candidate = first.model_copy(deep=True)
+    candidate.saved.custom = {'notes': 'null', 'feature_switch': 'true'}
+    rows = parameters(candidate)
+    assert [r.name for r in rows if r.pending] == ['feature_switch', 'notes']
+    assert len(compare_snapshots(first, candidate)) == 2
+
+    def request(name, value):
+        return ConfigurationUpdate.model_validate(
+            {
+                'operation_id': uuid4(),
+                'action': 'save',
+                'revision': 1,
+                'changes': [{'section': 'salt', 'custom': True, 'name': name, 'value': value}],
+            }
+        )
+
+    view = MasterConfigurationView.model_construct(parameters=rows, catalog=first.catalog)
+    record = SimpleNamespace(changes=build_changes(view, request('notes', 'null')))
+    assert confirmed_values(record, candidate, False)
+    assert not confirmed_values(record, candidate, True)
+    candidate.running.custom = candidate.saved.custom.copy()
+    assert confirmed_values(record, candidate, True)
+    record.changes = build_changes(view, request('notes', None))
+    assert not confirmed_values(record, candidate, False)
+    del candidate.saved.custom['notes']
+    assert confirmed_values(record, candidate, False)
+    assert not confirmed_values(record, candidate, True)
+    del candidate.running.custom['notes']
+    assert confirmed_values(record, candidate, True)
+    assert not any(row.pending for row in parameters(candidate))
+    for name, value in [
+        ('feature_switch', '1'),
+        ('feature_switch', '"false"'),
+        ('notes', '{"password":"a"}'),
+        ('include', '[]'),
+        ('transport', '"tcp"'),
+        ('new_field', None),
+        ('x', 'NaN'),
+        ('worker_pools', '{}'),
+    ]:
+        with pytest.raises(HTTPException) as error:
+            build_changes(view, request(name, value))
+        assert error.value.status_code == 422
+    view.catalog = None
+    with pytest.raises(HTTPException):
+        build_changes(view, request('notes', 'true'))
+
+
+@pytest.mark.parametrize(
+    'name',
+    [
+        'id',
+        'open_mode',
+        'ret_port',
+        'new_password',
+        'constructor',
+        'reactor',
+        'netapi_enable_clients',
+        'default_include',
+    ],
+)
+def test_custom_edits_cannot_bypass_standard_fields(name):
+    with pytest.raises(ValidationError):
+        ConfigurationValues(salt={}, bridge={}, custom={name: 'null'})
+
+
+def test_inherited_file_log_level_is_not_pending():
+    from saltbox_core.masters.services.configuration import parameters
+    from saltbox_core.masters.services.configuration_operations import confirmed_values
+
+    state = snapshot()
+    state.running.bridge['expire'] = 0
+    state.saved.salt.update(log_level='warning', log_level_logfile=None)
+    state.running.salt.update(log_level='warning', log_level_logfile='warning')
+    record = SimpleNamespace(changes=ConfigurationValues(salt={'log_level_logfile': None}, bridge={}))
+    assert confirmed_values(record, state, True)
+    assert not any(row.pending for row in parameters(state))
+    state.running.salt['log_level_logfile'] = 'error'
+    assert not confirmed_values(record, state, True)
+    assert [row.name for row in parameters(state) if row.pending] == ['log_level_logfile']
+
+
+@pytest.mark.parametrize(
+    'value',
+    [
+        '{"headers":{"Authorization":"example"}}',
+        '[{"Proxy-Authorization":"example"}]',
+        '"Bearer example"',
+        '"Basic example"',
+        '"Cookie: example"',
+    ],
+)
+def test_additional_credentials_rejected(value):
+    with pytest.raises(ValidationError) as error:
+        ConfigurationValues(salt={}, bridge={}, custom={'extra_setting': value})
+    assert 'example' not in str(error.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('result', [None, 'unknown', 'restarting'])
+async def test_silent_controller_stops_polling_without_resending(controller, mocker, result):
+    from uuid import uuid4
+
+    from fastapi import HTTPException
+
+    from saltbox_bridge_messages.configuration_command import ConfigurationReceipt
+    from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
+    from saltbox_core.masters.services import configuration_operations as control
+
+    service, master = controller
+    await service.record_configuration(master, 1, snapshot(), None)
+    mocker.patch.object(control, 'controller_key', return_value=bytes(32))
+    request = ConfigurationUpdate.model_validate(
+        {
+            'operation_id': uuid4(),
+            'revision': 1,
+            'action': 'save_apply',
+            'changes': [{'section': 'salt', 'name': 'loop_interval', 'value': 120}],
+        }
+    )
+    exchange = mocker.patch.object(
+        control,
+        'exchange',
+        return_value=None
+        if result is None
+        else ConfigurationReceipt(
+            master=master.master_id,
+            operation_id=request.operation_id,
+            nonce=uuid4(),
+            result=result,
+        ),
+    )
+    operations = control.ConfigurationOperations(service)
+    view = await operations.submit(master.master_id, request, 'alice')
+    assert view.operation.result in control.ACTIVE
+    mocker.patch.object(control, 'utc_now', return_value=view.operation.requested_at + control.CONFIRMATION_TIMEOUT)
+    assert await operations.reconcile(master)
+    assert not await operations.reconcile(master)
+    assert [call.args[2] for call in exchange.await_args_list] == ['save_apply', 'status']
+    view = await service.get_configuration(master.master_id)
+    assert view.operation.result == 'unconfirmed' and view.error == 'unavailable'
+    request.operation_id = uuid4()
+    with pytest.raises(HTTPException) as stale:
+        await operations.submit(master.master_id, request, 'alice')
+    assert stale.value.status_code == 409
+    await service.record_configuration(master, 2**60, snapshot(), None)
+    assert (await service.get_configuration(master.master_id)).error is None
+
+
+@pytest.mark.asyncio
+async def test_recovery_access_only_for_admin_and_unreadable_state(controller, mocker):
+    from saltbox_core.masters.routers import configuration as routes
+
+    service, master = controller
+    await service.record_configuration(master, 1, snapshot(), None)
+    mocker.patch.object(routes, 'controller_key', return_value=bytes(32))
+    for sequence, (error, role, allowed) in enumerate(
+        [
+            ('read_failed', 'saltbox_admin', True),
+            ('invalid_configuration', 'saltbox_admin', True),
+            ('unavailable', 'saltbox_admin', False),
+            ('read_failed', 'masters_admin', False),
+        ],
+        2,
+    ):
+        await service.record_configuration(master, sequence, None, error)
+        view = await service.get_configuration(master.master_id)
+        view.can_rollback = True
+        routes.with_access(view, master.master_id, SimpleNamespace(headers={'x-user-roles': role}))
+        assert view.can_rollback is allowed and not view.editable

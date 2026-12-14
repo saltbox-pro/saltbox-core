@@ -3,7 +3,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from saltbox_bridge_messages.configuration import ConfigurationValues, ControllerConfiguration
+from saltbox_bridge_messages.configuration import ConfigurationValues, ControllerConfiguration, OptionHint
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
 
@@ -36,6 +36,8 @@ class ConfigurationRevision(IDMixin):
     controller_id: PyObjectId
     revision: int
     confirmed_at: Iso8601ZDatetime
+    actor: str | None = None
+    result: str | None = None
     snapshot: ControllerConfiguration
 
 
@@ -55,6 +57,7 @@ class ConfigurationParameter(BaseModel):
 
 
 class MasterConfigurationView(BaseModel):
+    catalog: dict[str, OptionHint] | None = None
     editable: bool = False
     can_rollback: bool = False
     operation: OperationStatus | None = None
@@ -78,13 +81,16 @@ class ConfigurationChange(BaseModel):
 class ConfigurationRevisionInfo(BaseModel):
     revision: int
     confirmed_at: Iso8601ZDatetime
+    actor: str | None = None
+    result: str | None = None
     changes: list[ConfigurationChange]
 
 
 class ConfigurationPatch(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     section: Literal['salt', 'bridge']
-    name: str = Field(pattern=r'^[a-z_]+$', max_length=64)
+    name: str = Field(pattern=r'^[a-z][a-z0-9_]*$', max_length=96)
+    custom: bool = False
     value: ConfigurationScalar
 
 
@@ -93,7 +99,7 @@ class ConfigurationUpdate(BaseModel):
     revision: int = Field(ge=1)
     operation_id: UUID
     action: Literal['save', 'save_apply', 'apply', 'rollback']
-    changes: list[ConfigurationPatch] = Field(max_length=33)
+    changes: list[ConfigurationPatch] = Field(max_length=192)
 
 
 class OperationRecord(IDMixin):
@@ -102,6 +108,7 @@ class OperationRecord(IDMixin):
     revision: int
     action: str
     actor: str
+    actor_name: str | None = None
     requested_at: Iso8601ZDatetime
     request_hash: str
     changes: ConfigurationValues
