@@ -4,7 +4,7 @@ from typing import Any, Literal
 
 from redis.exceptions import RedisError
 
-from saltbox_bridge_messages.configuration import MAX_LOOP_INTERVAL, ConfigurationValues, ControllerConfiguration
+from saltbox_bridge_messages import MAX_LOOP_INTERVAL, ConfigurationValues, ControllerConfiguration, MasterStatus
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationChange,
     ConfigurationParameter,
@@ -117,14 +117,19 @@ def configuration_view(master: MasterConfigurationProjection) -> MasterConfigura
     state = master.configuration
     snapshot = state.snapshot if state else None
     confirmed = state.confirmed_at if state else None
+    stale = confirmed is None or utc_now() - confirmed >= STALE_AFTER or bool(state and state.error)
     return MasterConfigurationView(
+        editable=bool(
+            master.status == MasterStatus.ACCEPTED and snapshot and snapshot.write_protocol == 2 and not stale
+        ),
+        edit_token=snapshot.source_revision if snapshot else None,
         catalog=snapshot.catalog if snapshot else None,
         operation=master.configuration_operation,
         revision=state.revision if state else 0,
         checked_at=state.checked_at if state else None,
         confirmed_at=confirmed,
         error=state.error if state else None,
-        stale=confirmed is not None and (utc_now() - confirmed >= STALE_AFTER or bool(state and state.error)),
+        stale=stale and confirmed is not None,
         salt_version=snapshot.salt_version if snapshot else None,
         bridge_version=snapshot.bridge_version if snapshot else None,
         parameters=parameters(snapshot) if snapshot else [],

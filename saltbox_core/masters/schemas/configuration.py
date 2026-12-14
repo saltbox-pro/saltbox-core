@@ -3,10 +3,11 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from saltbox_bridge_messages.configuration import ConfigurationValues, ControllerConfiguration, OptionHint
+from saltbox_bridge_messages import ConfigurationValues, ControllerConfiguration, MasterStatus, OptionHint
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
 
+type OperationReason = Literal['timeout', 'transport', 'invalid_response', 'internal']
 ConfigurationError = Literal['unavailable', 'invalid_response', 'read_failed', 'invalid_configuration', 'unsupported']
 
 
@@ -22,12 +23,14 @@ class ConfigurationState(BaseModel):
 class OperationStatus(BaseModel):
     operation_id: str
     result: str
+    reason: OperationReason | None = None
     action: str
     actor: str
     requested_at: Iso8601ZDatetime
 
 
 class MasterConfigurationProjection(IDMixin):
+    status: MasterStatus
     configuration_operation: OperationStatus | None = None
     configuration: ConfigurationState | None = None
 
@@ -57,9 +60,9 @@ class ConfigurationParameter(BaseModel):
 
 
 class MasterConfigurationView(BaseModel):
+    edit_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     catalog: dict[str, OptionHint] | None = None
     editable: bool = False
-    can_rollback: bool = False
     operation: OperationStatus | None = None
     revision: int
     checked_at: Iso8601ZDatetime | None
@@ -95,10 +98,11 @@ class ConfigurationPatch(BaseModel):
 
 
 class ConfigurationUpdate(BaseModel):
+    edit_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     model_config = ConfigDict(extra='forbid')
     revision: int = Field(ge=1)
     operation_id: UUID
-    action: Literal['save', 'save_apply', 'apply', 'rollback']
+    action: Literal['save', 'save_apply', 'apply']
     changes: list[ConfigurationPatch] = Field(max_length=192)
 
 
@@ -113,3 +117,4 @@ class OperationRecord(IDMixin):
     request_hash: str
     changes: ConfigurationValues
     result: str
+    reason: OperationReason | None = None

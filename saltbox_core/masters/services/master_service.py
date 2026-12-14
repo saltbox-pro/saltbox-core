@@ -3,12 +3,13 @@ from typing import Annotated, Any
 
 from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
+from redis.exceptions import RedisError
 
-from saltbox_bridge_messages import CoreEmptyMessage, MasterStatus
-from saltbox_bridge_messages.configuration import BridgeConfigurationResponse, ControllerConfiguration
+from saltbox_bridge_messages import BridgeConfigurationResponse, ControllerConfiguration, CoreEmptyMessage, MasterStatus
+from saltbox_core.config import logger
+from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
 from saltbox_core.masters.repositories.configuration import (
     ConfigurationHistoryRepository,
-    ConfigurationOperationRepository,
 )
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
 from saltbox_core.masters.schemas.configuration import (
@@ -40,15 +41,6 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
     async def get_configuration(self, master_id: str) -> MasterConfigurationView:
         master = await self.repo.get({'master_id': master_id}, projection_model=MasterConfigurationProjection)
         view = configuration_view(master)
-        if view.operation:
-            journal = ConfigurationOperationRepository(self.repo.collection.database)
-            view.can_rollback = await journal.exists(
-                {
-                    'controller_id': master.id,
-                    'action': {'$in': ['save', 'save_apply', 'rollback']},
-                    'result': {'$in': ['saved', 'applied']},
-                }
-            )
         if (master.configuration is None or view.error == 'unavailable') and await missing_configuration_channel(
             master_id
         ):
@@ -106,7 +98,11 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             data = await send_message_and_wait_response_to_master(
                 CoreEmptyMessage(master=master.master_id), 'configuration', broker=get_faststream_broker()
             )
+        except (TimeoutResponseToMasterException, RedisError, OSError) as exc:
+            logger.warning('Controller %s configuration refresh failed (%s)', master_id, type(exc).__name__)
+            error = 'unavailable'
         except Exception:
+            logger.exception('Unexpected configuration refresh failure for %s', master_id)
             error = 'unavailable'
         else:
             try:
@@ -145,7 +141,11 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             state.checked_at = checked_at
             state.request_time_us = request_time_us
             state.error = error
-            changed = snapshot is not None and snapshot != state.snapshot
+            # Re-rendering identical files on boot changes their metadata. Keep the latest
+            # conflict token but only record revisions that the history API can explain.
+            changed = snapshot is not None and (
+                state.snapshot is None or bool(compare_snapshots(state.snapshot, snapshot))
+            )
             if snapshot is not None:
                 state.confirmed_at = checked_at
                 state.snapshot = snapshot
