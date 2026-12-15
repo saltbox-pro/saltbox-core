@@ -16,12 +16,12 @@ from saltbox_core.event_bus.redis.masters_subscribers import auth, sync_saltbox_
 from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.masters.routers.master_route import router
 from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema
-from saltbox_core.masters.services.master_service import MasterService, get_master_service
+from saltbox_core.masters.services.master_service import get_master_service
 
 
 @pytest.fixture
 def master_service(mocked_db):
-    return MasterService(MasterRepository(mocked_db))
+    return get_master_service(MasterRepository(mocked_db))
 
 
 @pytest.fixture

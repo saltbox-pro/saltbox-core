@@ -6,7 +6,7 @@ from saltbox_bridge_messages import CoreEmptyMessage, CoreMessageBase, MasterSta
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
 from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.masters.schemas.master_schemas import MasterMasterIdOnlySchema, MasterModel
-from saltbox_core.masters.services.master_service import MasterService
+from saltbox_core.masters.services.master_service import get_master_service
 from saltbox_sdk.db.mongo.config import get_mongo_db
 
 
@@ -73,7 +73,7 @@ async def send_message_to_every_master(
     message_kwargs.pop('master', None)
     mongo_db = get_mongo_db()
     master_repo = MasterRepository(mongo_db)
-    masters = await MasterService(master_repo).get_list(
+    masters = await get_master_service(master_repo).get_list(
         query=query, skip=0, limit=0, projection_model=MasterMasterIdOnlySchema
     )
 

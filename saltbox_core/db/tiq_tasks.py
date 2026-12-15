@@ -28,7 +28,7 @@ class _NotifyServicesStoreSingleton:
         from saltbox_core.jobs.services.job_return_service import JobReturnService
         from saltbox_core.jobs.services.job_services import JobService
         from saltbox_core.masters.repositories.master_repository import MasterRepository
-        from saltbox_core.masters.services.master_service import MasterService
+        from saltbox_core.masters.services.master_service import get_master_service
         from saltbox_core.minion_collections.repositories.collection import CollectionRepository
         from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
         from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
@@ -56,7 +56,7 @@ class _NotifyServicesStoreSingleton:
         mongo_db = get_mongo_db()
 
         master_repository = MasterRepository(database=mongo_db)
-        master_service = MasterService(repo=master_repository)
+        master_service = get_master_service(repo=master_repository)
         job_return_repository = JobReturnRepository(database=mongo_db, rdb=rdb)
         job_return_service = JobReturnService(repo=job_return_repository, rdb=rdb)
         job_repository = JobRepository(database=mongo_db)

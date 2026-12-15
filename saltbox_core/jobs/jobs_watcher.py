@@ -11,7 +11,7 @@ from saltbox_core.jobs.schemas.job_schemas import JobSimpleWithSourceSchema, Job
 from saltbox_core.jobs.services.job_return_service import JobReturnService
 from saltbox_core.jobs.services.job_services import JobService
 from saltbox_core.masters.repositories.master_repository import MasterRepository
-from saltbox_core.masters.services.master_service import MasterService
+from saltbox_core.masters.services.master_service import get_master_service
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.task_templates.repositories.template import TaskTemplateRepository
@@ -50,7 +50,7 @@ class JobsWatcher:
             job_repository=JobRepository(db),
             job_return_service=self.job_return_service,
             task_template_service=task_template_service,
-            master_service=MasterService(repo=MasterRepository(db)),
+            master_service=get_master_service(repo=MasterRepository(db)),
         )
 
     async def timeout_job_return(self, job_return: JobReturnForJobWatcherSchema) -> None:

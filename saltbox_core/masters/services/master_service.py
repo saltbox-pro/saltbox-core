@@ -8,15 +8,15 @@ from redis.exceptions import RedisError
 from saltbox_bridge_messages import BridgeConfigurationResponse, ControllerConfiguration, CoreEmptyMessage, MasterStatus
 from saltbox_core.config import logger
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
-from saltbox_core.masters.repositories.configuration import (
-    ConfigurationHistoryRepository,
-)
+from saltbox_core.masters.repositories.configuration import MasterConfigurationRepository
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
 from saltbox_core.masters.schemas.configuration import (
+    ConfigurationAttempt,
     ConfigurationChange,
     ConfigurationError,
     ConfigurationRevisionInfo,
     ConfigurationState,
+    MasterConfigurationModel,
     MasterConfigurationProjection,
     MasterConfigurationView,
 )
@@ -26,42 +26,90 @@ from saltbox_core.masters.schemas.master_schemas import (
     MasterUpdateSchema,
 )
 from saltbox_core.masters.services.configuration import (
+    ACTIVE,
     compare_snapshots,
     configuration_view,
+    confirms_pending,
+    is_applied,
     missing_configuration_channel,
 )
-from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
+from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService
 from saltbox_sdk.utilities.helpers import utc_now
 
 
+def matches_attempt(
+    version: MasterConfigurationModel | None, attempt: ConfigurationAttempt | None, *, outdated: bool
+) -> bool:
+    last = version.latest if version else None
+    if last and last.result in ACTIVE:
+        if not attempt or last.operation_id != attempt.operation_id:
+            return False
+        # A later status poll can finish before the original, definitive receipt.
+        return (
+            not outdated
+            or attempt.result not in ACTIVE
+            or (last.result == 'unknown' and attempt.result == 'restarting')
+        )
+    return not outdated and attempt is None
+
+
+def update_attempt(version: MasterConfigurationModel, attempt: ConfigurationAttempt) -> None:
+    version.attempts[-1] = attempt
+    if attempt.result == 'restarting':
+        version.status = 'applying'
+    elif attempt.result == 'unconfirmed':
+        version.status = 'unconfirmed'
+    elif attempt.result not in (*ACTIVE, 'applied', 'saved'):
+        version.status = 'failed'
+
+
 class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreateSchema, MasterUpdateSchema]):
+    def __init__(self, repo: MasterRepository, configurations: MasterConfigurationRepository) -> None:
+        super().__init__(repo)
+        self.configurations = configurations
+
+    async def current_version(
+        self, master: MasterConfigurationProjection, *, tx: MongoTransaction | None = None
+    ) -> MasterConfigurationModel | None:
+        if not master.configuration or not master.configuration.revision:
+            return None
+        return await self.configurations.get_revision(
+            master.id, master.configuration.revision, session=tx.session if tx else None
+        )
+
     async def get_configuration(self, master_id: str) -> MasterConfigurationView:
-        master = await self.repo.get({'master_id': master_id}, projection_model=MasterConfigurationProjection)
-        view = configuration_view(master)
-        if (master.configuration is None or view.error == 'unavailable') and await missing_configuration_channel(
-            master_id
-        ):
+        async def read(tx: MongoTransaction) -> tuple[MasterConfigurationView, bool]:
+            master = await self.repo.get(
+                {'master_id': master_id}, projection_model=MasterConfigurationProjection, session=tx.session
+            )
+            view = configuration_view(master, await self.current_version(master, tx=tx))
+            if not view.operation and view.revision > 1:
+                view.operation = await self.configurations.last_operation(master.id, session=tx.session)
+            return view, master.configuration is None or view.error == 'unavailable'
+
+        view, check_channel = await transact(read)
+        if check_channel and await missing_configuration_channel(master_id):
             view.error = 'unsupported'
         return view
 
     async def configuration_history(
         self, master_id: str, skip: int, limit: int
     ) -> PaginatedResponse[ConfigurationRevisionInfo]:
-        master = await self.get_by_master_id(master_id)
-        history = ConfigurationHistoryRepository(self.repo.collection.database)
+        master = await self.repo.get({'master_id': master_id}, projection_model=EmptyModel)
+        history = self.configurations
         query = {'controller_id': master.id}
         # Include the preceding snapshot for the last visible revision, even across pages.
-        versions = await history.get_list(query, skip=skip, limit=limit + 1, sort={'revision': SortOrder.DESC})
+        versions = await history.history(master.id, skip=skip, limit=limit + 1)
         items = [
             ConfigurationRevisionInfo(
                 revision=version.revision,
-                confirmed_at=version.confirmed_at,
-                actor=version.actor,
-                result=version.result,
-                changes=compare_snapshots(versions[index + 1].snapshot, version.snapshot)
+                confirmed_at=version.history_time,
+                actor=(version.latest.actor_name or version.latest.actor) if version.latest else None,
+                result=version.latest.result if version.latest else None,
+                changes=compare_snapshots(versions[index + 1].target, version.target)
                 if index + 1 < len(versions)
                 else [],
             )
@@ -72,15 +120,13 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
     async def compare_configuration(
         self, master_id: str, from_revision: int, to_revision: int
     ) -> list[ConfigurationChange]:
-        master = await self.get_by_master_id(master_id)
-        history = ConfigurationHistoryRepository(self.repo.collection.database)
-        before = await history.get({'controller_id': master.id, 'revision': from_revision})
-        after = await history.get({'controller_id': master.id, 'revision': to_revision})
-        return compare_snapshots(before.snapshot, after.snapshot)
-
-    async def configuration_revision(self, controller_id: PyObjectId, revision: int) -> ControllerConfiguration:
-        history = ConfigurationHistoryRepository(self.repo.collection.database)
-        return (await history.get({'controller_id': controller_id, 'revision': revision})).snapshot
+        master = await self.repo.get({'master_id': master_id}, projection_model=EmptyModel)
+        history = self.configurations
+        before = await history.get_revision(master.id, from_revision, catalog=False)
+        if from_revision == to_revision:
+            return []
+        after = await history.get_revision(master.id, to_revision, catalog=False)
+        return compare_snapshots(before.target, after.target)
 
     async def refresh_configuration(self, master_id: str) -> None:
         # The notification is only a trigger. Bind the reply to our own addressed request.
@@ -123,51 +169,79 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         snapshot: ControllerConfiguration | None,
         error: ConfigurationError | None,
         *,
-        actor: str | None = None,
-        result: str | None = None,
+        attempt: ConfigurationAttempt | None = None,
     ) -> None:
         checked_at = utc_now()
-        history = ConfigurationHistoryRepository(self.repo.collection.database)
         query = {'_id': master.id, 'master_id': master.master_id, 'status': MasterStatus.ACCEPTED}
 
         async def work(tx: MongoTransaction) -> None:
             current = await self.repo.get(query, projection_model=MasterConfigurationProjection, session=tx.session)
-            state = current.configuration
-            if state is None:
-                state = ConfigurationState(request_time_us=request_time_us, checked_at=checked_at)
-            elif state.request_time_us >= request_time_us:
+            latest_request = current.configuration.request_time_us if current.configuration else 0
+            previous = await self.current_version(current, tx=tx)
+            if not matches_attempt(previous, attempt, outdated=latest_request >= request_time_us):
                 return
 
-            state.checked_at = checked_at
-            state.request_time_us = request_time_us
-            state.error = error
-            # Re-rendering identical files on boot changes their metadata. Keep the latest
-            # conflict token but only record revisions that the history API can explain.
-            changed = snapshot is not None and (
-                state.snapshot is None or bool(compare_snapshots(state.snapshot, snapshot))
+            state = ConfigurationState(
+                request_time_us=max(latest_request, request_time_us),
+                checked_at=checked_at,
+                error=error,
+                confirmed_at=current.configuration.confirmed_at if current.configuration else None,
+                revision=previous.revision if previous else 0,
             )
+            if previous and attempt:
+                update_attempt(previous, attempt)
+            observed = previous
+            changed = snapshot is not None and (not previous or previous.snapshot != snapshot)
             if snapshot is not None:
                 state.confirmed_at = checked_at
-                state.snapshot = snapshot
-                if changed:
-                    state.revision += 1
+                if changed or attempt:
+                    observed = self._observe(master.id, state, previous, snapshot)
 
-            # Serialize concurrent deliveries on the master document before inserting history.
+            # Serialize writers on the controller before inserting a new revision.
             await self.repo.update(query, {'configuration': state.model_dump()}, session=tx.session)
-            if changed and snapshot is not None:
-                await history.create(
-                    {
-                        'controller_id': master.id,
-                        'revision': state.revision,
-                        'confirmed_at': checked_at,
-                        'actor': actor,
-                        'result': result,
-                        'snapshot': snapshot.model_dump(),
-                    },
-                    session=tx.session,
-                )
+            if previous and (attempt or (changed and observed is previous)):
+                await self.configurations.store(previous, tx, snapshot_changed=changed and observed is previous)
+            if observed and observed is not previous:
+                await self.configurations.store(observed, tx, new=True)
 
         await transact(work)
+
+    @staticmethod
+    def _observe(
+        controller_id: PyObjectId,
+        state: ConfigurationState,
+        version: MasterConfigurationModel | None,
+        snapshot: ControllerConfiguration,
+    ) -> MasterConfigurationModel:
+        now = state.checked_at
+        pending = not is_applied(snapshot)
+        if version:
+            target = version.target
+            changes = compare_snapshots(target, snapshot)
+            if not changes or (not version.applied_at and not pending and confirms_pending(target, changes)):
+                version.saved_at = version.saved_at or now
+                if not pending:
+                    version.applied_at = version.applied_at or now
+                if not version.latest or version.latest.result in {'saved', 'applied'} or changes:
+                    version.status = 'saved' if pending else 'applied'
+                version.snapshot = snapshot
+                return version
+            if target is not version.snapshot and not compare_snapshots(version.snapshot, snapshot):
+                # Rejection before writing: refresh the token, preserve the proposed edit.
+                version.snapshot = snapshot
+                return version
+        # The controller reported a different file or a partial application.
+        state.revision += 1
+        return MasterConfigurationModel(
+            _id=PyObjectId(),
+            controller_id=controller_id,
+            revision=state.revision,
+            snapshot=snapshot,
+            created_at=now,
+            saved_at=now,
+            applied_at=None if pending else now,
+            status='saved' if pending else 'applied',
+        )
 
     async def get_by_master_id(
         self,
@@ -214,4 +288,4 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
 
 
 def get_master_service(repo: Annotated[MasterRepository, Depends(get_master_repository)]) -> MasterService:
-    return MasterService(repo)
+    return MasterService(repo, configurations=MasterConfigurationRepository(repo.collection.database))

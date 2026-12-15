@@ -8,8 +8,10 @@ from saltbox_bridge_messages import MAX_LOOP_INTERVAL, ConfigurationValues, Cont
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationChange,
     ConfigurationParameter,
+    MasterConfigurationModel,
     MasterConfigurationProjection,
     MasterConfigurationView,
+    OperationStatus,
 )
 from saltbox_sdk.db.redis.config import get_redis_now
 from saltbox_sdk.utilities.helpers import utc_now
@@ -48,6 +50,7 @@ def editor_fields(section: str, name: str) -> dict[str, Any]:
     if name in {
         'loop_interval',
         'maintenance_interval',
+        'delator_wait_time',
         'worker_threads',
         'runner_batch_size',
         'max_count_of_gather_minions',
@@ -71,6 +74,15 @@ def effective_saved(snapshot: ControllerConfiguration, section: str, name: str) 
     if section == 'salt' and name == 'log_level_logfile' and value is None:
         return saved.get('log_level')
     return value
+
+
+def is_applied(snapshot: ControllerConfiguration) -> bool:
+    for group in SECTIONS:
+        running = getattr(snapshot.running, group)
+        for key, value in getattr(snapshot.saved, group).items():
+            if key not in running or running[key] not in (value, effective_saved(snapshot, group, key)):
+                return False
+    return snapshot.saved.custom == snapshot.running.custom
 
 
 def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter]:
@@ -116,12 +128,20 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
     return result
 
 
-def configuration_view(master: MasterConfigurationProjection) -> MasterConfigurationView:
+def confirms_pending(target: ControllerConfiguration, changes: list[ConfigurationChange]) -> bool:
+    # Do not attribute an independent runtime change to the author of the saved file.
+    pending = {(row.section, row.name) for row in parameters(target) if row.pending or 'running' not in row.values}
+    return all(change.source == 'running' and (change.section, change.name) in pending for change in changes)
+
+
+def configuration_view(
+    master: MasterConfigurationProjection, version: MasterConfigurationModel | None
+) -> MasterConfigurationView:
     state = master.configuration
-    snapshot = state.snapshot if state else None
+    snapshot = version.snapshot if version else None
     confirmed = state.confirmed_at if state else None
     now = utc_now()
-    operation = master.configuration_operation
+    operation = OperationStatus.model_validate(version.latest.model_dump()) if version and version.latest else None
     waiting = bool(operation and operation.result in ACTIVE)
     error = state.error if state else None
     if waiting and operation and now - operation.requested_at >= CONFIRMATION_TIMEOUT:

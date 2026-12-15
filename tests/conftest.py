@@ -31,8 +31,9 @@ def _project(doc, projection):
 class AsyncMockCollection:
     """Asynchronous wrapper for mongomock collection"""
 
-    def __init__(self, collection, mocker):
+    def __init__(self, collection, mocker, database):
         self.collection = collection
+        self.database = database
         self._inserted_docs = {}  # for storing inserted documents
         self.mocker = mocker
 
@@ -60,7 +61,9 @@ class AsyncMockCollection:
         """Эмуляция метода find"""
         cursor_results = []
 
-        if filter and '_id' in filter and not isinstance(filter['_id'], dict):
+        if projection and any(isinstance(v, dict) and '$slice' in v for v in projection.values()):
+            cursor_results = list(self.collection.find(filter, projection, sort=sort, limit=limit, skip=skip))
+        elif filter and '_id' in filter and not isinstance(filter['_id'], dict):
             # If the filter contains an _id, we check if it exists in the inserted documents
             doc_id = filter['_id']
             if doc_id in self._inserted_docs:
@@ -92,9 +95,7 @@ class AsyncMockCollection:
                 foreign = self.collection.database[lookup['from']]
                 for document in documents:
                     query = {lookup['foreignField']: document[lookup['localField']]}
-                    document[lookup['as']] = list(foreign.aggregate([
-                        {'$match': query}, *lookup.get('pipeline', [])
-                    ]))
+                    document[lookup['as']] = list(foreign.aggregate([{'$match': query}, *lookup.get('pipeline', [])]))
             elif '$unset' in stage:
                 for document in documents:
                     for field in stage['$unset']:
@@ -136,15 +137,24 @@ class AsyncMockCollection:
         result = self.collection.update_many(filter, update, upsert=upsert)
         return self.mocker.MagicMock(modified_count=result.modified_count, matched_count=result.matched_count)
 
-    async def find_one(self, filter=None, projection=None, session=None):
+    async def find_one(self, filter=None, projection=None, session=None, sort=None):
         """Эмуляция метода find_one"""
-        return self.collection.find_one(filter=filter, projection=projection)
+        return self.collection.find_one(filter=filter, projection=projection, sort=sort)
 
     # TODO @: check and fix this
     async def find_one_and_update(
         self, filter, update, upsert=False, return_document=None, session=None, projection=None
     ):
         """Эмуляция метода find_one_and_update"""
+        if projection == {'size': {'$bsonSize': '$$ROOT'}}:
+            # mongomock does not support aggregation expressions in this projection.
+            from bson import encode
+
+            # find_one_and_update also drops the positional subquery in mongomock.
+            if not self.collection.update_one(filter, update).matched_count:
+                return None
+            row = self.collection.find_one({'_id': filter['_id']})
+            return {'_id': row['_id'], 'size': len(encode(row))}
         # Проверяем, если в фильтре есть _id
         if '_id' in filter:
             doc_id = filter['_id']
@@ -215,7 +225,7 @@ class AsyncMockDatabase:
 
     def __getitem__(self, collection_name):
         if collection_name not in self.collections:
-            self.collections[collection_name] = AsyncMockCollection(self.db[collection_name], self.mocker)
+            self.collections[collection_name] = AsyncMockCollection(self.db[collection_name], self.mocker, self)
         return self.collections[collection_name]
 
 

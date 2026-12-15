@@ -17,7 +17,6 @@ class ConfigurationState(BaseModel):
     confirmed_at: Iso8601ZDatetime | None = None
     error: ConfigurationError | None = None
     revision: int = 0
-    snapshot: ControllerConfiguration | None = None
 
 
 class OperationStatus(BaseModel):
@@ -31,17 +30,7 @@ class OperationStatus(BaseModel):
 
 class MasterConfigurationProjection(IDMixin):
     status: MasterStatus
-    configuration_operation: OperationStatus | None = None
     configuration: ConfigurationState | None = None
-
-
-class ConfigurationRevision(IDMixin):
-    controller_id: PyObjectId
-    revision: int
-    confirmed_at: Iso8601ZDatetime
-    actor: str | None = None
-    result: str | None = None
-    snapshot: ControllerConfiguration
 
 
 type ConfigurationScalar = bool | int | float | str | None
@@ -106,15 +95,36 @@ class ConfigurationUpdate(BaseModel):
     changes: list[ConfigurationPatch] = Field(max_length=192)
 
 
-class OperationRecord(IDMixin):
-    controller_id: PyObjectId
-    operation_id: str
-    revision: int
-    action: str
-    actor: str
+class ConfigurationAttempt(OperationStatus):
     actor_name: str | None = None
-    requested_at: Iso8601ZDatetime
     request_hash: str
     changes: ConfigurationValues
-    result: str
-    reason: OperationReason | None = None
+    finished_at: Iso8601ZDatetime | None = None
+
+
+class MasterConfigurationModel(IDMixin):
+    controller_id: PyObjectId
+    revision: int
+    snapshot: ControllerConfiguration
+    status: Literal['saving', 'saved', 'applying', 'applied', 'failed', 'unconfirmed']
+    created_at: Iso8601ZDatetime
+    saved_at: Iso8601ZDatetime | None = None
+    applied_at: Iso8601ZDatetime | None = None
+    attempts: list[ConfigurationAttempt] = Field(default_factory=list)
+
+    @property
+    def latest(self) -> ConfigurationAttempt | None:
+        return self.attempts[-1] if self.attempts else None
+
+    @property
+    def target(self) -> ControllerConfiguration:
+        # Keep the actual snapshot for the editor until the controller confirms the save.
+        if self.saved_at or not self.latest:
+            return self.snapshot
+        return self.snapshot.model_copy(update={'saved': self.snapshot.saved.with_changes(self.latest.changes)})
+
+    @property
+    def history_time(self) -> Iso8601ZDatetime:
+        if self.latest:
+            return self.latest.finished_at or self.latest.requested_at
+        return self.saved_at or self.created_at
