@@ -3,8 +3,6 @@ from datetime import datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
-from pymongo.asynchronous.database import AsyncDatabase
-
 from saltbox_bridge_messages import CoreEmptyMessage
 from saltbox_core.config import SETTINGS, logger
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
@@ -76,10 +74,9 @@ async def ping(name: str) -> str:
     return 'succeed' if response.get('status') == 'succeed' else 'error'
 
 
-async def check_one(db: AsyncDatabase, name: str, *, manual: bool) -> str:
+async def check_one(repo: MasterRepository, periods: PeriodRepository, name: str, *, manual: bool) -> str:
     started = utc_now()
     token = uuid4().hex
-    repo = MasterRepository(db)
     row = await repo.claim_ping(name, started, token, manual=manual)
     if not row:
         return 'pending'
@@ -93,15 +90,17 @@ async def check_one(db: AsyncDatabase, name: str, *, manual: bool) -> str:
         if not await repo.complete_ping(row['_id'], token, fields, tx.session):
             return False
         for state, at in changes:
-            await PeriodRepository(db).transition('master', [row['_id']], name, state, at, tx.session)
+            await periods.transition('master', [row['_id']], name, state, at, tx.session)
         return True
 
     return result if await transact(finish) else 'unknown'
 
 
-async def check_masters(db: AsyncDatabase) -> dict[str, str]:
-    names = await MasterRepository(db).ping_targets()
-    results = await asyncio.gather(*(check_one(db, name, manual=True) for name in names), return_exceptions=True)
+async def check_masters(repo: MasterRepository, periods: PeriodRepository) -> dict[str, str]:
+    names = await repo.ping_targets()
+    results = await asyncio.gather(
+        *(check_one(repo, periods, name, manual=True) for name in names), return_exceptions=True
+    )
     response = {}
     for name, result in zip(names, results, strict=True):
         if isinstance(result, BaseException):

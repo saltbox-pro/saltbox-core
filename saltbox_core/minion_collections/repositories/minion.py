@@ -278,6 +278,23 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         else:
             return await self.get(query=query)
 
+    async def update_registered_grains(
+        self, master: str, minion_id: str, grains: dict[str, Any], *, stamp: datetime
+    ) -> None:
+        # A registration may disappear or be replaced between receiving the event and this write.
+        await self.collection.update_one(
+            {
+                'master': master,
+                'minion_id': minion_id,
+                '$or': [
+                    {'presence_registration': {'$lte': stamp}},
+                    {'presence_registration': None, 'created': {'$lte': stamp}},
+                    {'presence_registration': None, 'created': None},
+                ],
+            },
+            {'$set': {'grains': grains, 'modified': utc_now()}},
+        )
+
     async def create_many(
         self,
         data: list[MinionCreateSchema],

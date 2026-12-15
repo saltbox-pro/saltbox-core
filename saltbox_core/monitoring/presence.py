@@ -1,18 +1,17 @@
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
-from typing import Any, Literal, NamedTuple
+from typing import Annotated, Any, Literal, NamedTuple
 
 from bson import ObjectId
+from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession
-from pymongo.asynchronous.database import AsyncDatabase
 
 from saltbox_bridge_messages import MAX_LOOP_INTERVAL
 from saltbox_core.config import SETTINGS
-from saltbox_core.masters.repositories.configuration import ConfigurationHistoryRepository
-from saltbox_core.masters.repositories.master_repository import MasterRepository
-from saltbox_core.monitoring.periods import RECONNECT, PeriodRepository, State, utc
-from saltbox_core.monitoring.presence_repository import PresenceRepository, SignalRepository
+from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
+from saltbox_core.monitoring.periods import RECONNECT, History, PeriodRepository, State, Window, utc
+from saltbox_core.monitoring.presence_repository import RECENT, PresenceRepository, PresenceUpdate, SignalRepository
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.utilities.helpers import utc_now
 
@@ -90,22 +89,11 @@ def observation_policy(options: dict[str, Any], at: datetime) -> tuple[bool, dat
     return False, at + timedelta(seconds=SETTINGS.minion_inactive_period)
 
 
-async def options_at(
-    db: AsyncDatabase, master: dict[str, Any], at: datetime, session: AsyncClientSession
-) -> dict[str, Any]:
-    config = master.get('configuration') or {}
-    if not config.get('confirmed_at'):
-        return {}
-    if at < utc(config['confirmed_at']):
-        config = await ConfigurationHistoryRepository(db).running_at(master['_id'], at, session)
-    return dict(config.get('snapshot', {}).get('running', {}).get('salt', {}))
-
-
 # Store a bounded suffix of Salt observations, not the contents of jobs or full lists.
 # A checkpoint is the state immediately after a signal, before the expiry worker runs.
-RECENT = 32
 type SignalKind = Literal['lost', 'missing', 'gap', 'return', 'tcp_return', 'present']
-PRIORITY = ('lost', 'missing', 'gap', 'return', 'tcp_return', 'present')
+# A gap inferred on redelivery cannot erase evidence already accepted at the same time.
+PRIORITY = ('gap', 'lost', 'missing', 'return', 'tcp_return', 'present')
 
 
 class Signal(NamedTuple):
@@ -141,11 +129,9 @@ def points(samples: list[Any]) -> list[tuple[Any, ...]]:
     return [tuple(utc(v) if isinstance(v, datetime) else v for v in sample) for sample in samples]
 
 
-def first_seen(row: dict[str, Any], signal: Signal) -> datetime | None:
+def first_seen(row: dict[str, Any]) -> datetime | None:
     first = row.get('presence_first') or row.get('last_activity')
-    if not first:
-        return signal.at if signal.positive else None
-    return min(utc(first), signal.at) if signal.positive else utc(first)
+    return utc(first) if first else None
 
 
 class PresenceBatch:
@@ -155,7 +141,7 @@ class PresenceBatch:
         self.delayed: dict[ObjectId, tuple[dict[str, Any], Signal, datetime]] = {}
         self.rewinds: dict[datetime, list[ObjectId]] = defaultdict(list)
         self.changes: dict[ObjectId, tuple[str, list[tuple[State, datetime]]]] = {}
-        self.updates: dict[tuple[Any, ...], list[ObjectId]] = defaultdict(list)
+        self.updates: dict[PresenceUpdate, list[ObjectId]] = defaultdict(list)
 
     def add(
         self,
@@ -172,6 +158,10 @@ class PresenceBatch:
         if changes:
             self.changes[row['_id']] = row['master'], changes
         old = Observation.read(row).fields()
+        # Preserve the legacy activity filter until an observation reaches that time.
+        # Still keep earlier signals for an out-of-order replay.
+        if not row.get('last_activity') or (after.stamp and after.stamp >= utc(row['last_activity'])):
+            old['presence_status'] = row.get('presence_status')
         delta = tuple((key, value) for key, value in after.fields().items() if old[key] != value)
         if append and len(row.get('presence_recent', ())) >= RECENT:
             replace_recent = (*points(row['presence_recent']), append)
@@ -186,23 +176,26 @@ class PresenceBatch:
                 start += size
             replace_recent = replace_recent[start:]
         if delta or seen or append or replace_recent is not None:
-            self.updates[delta, seen, append, replace_recent].append(row['_id'])
+            self.updates[PresenceUpdate(delta, seen, append, replace_recent)].append(row['_id'])
 
     def record(self, row: dict[str, Any], signal: Signal, now: datetime) -> None:
         before = Observation.read(row)
         seen = signal.at if signal.positive else None
-        if (before.stamp and signal.at <= before.stamp) or (
-            before.disconnected and signal.at < before.disconnected + RECONNECT
+        first = first_seen(row)
+        if (
+            (before.stamp and signal.at <= before.stamp)
+            or (before.disconnected and signal.at < before.disconnected + RECONNECT)
+            or (seen and first and seen < first)
         ):
             recent = points(row.get('presence_recent', []))
             if recent and signal.at <= recent[0][0]:
                 if signal.at == recent[0][0] and PRIORITY.index(signal.kind) <= PRIORITY.index(recent[0][1]):
                     return
                 self.delayed[row['_id']] = (row, signal, now)
-            elif recent:
+            else:
                 self.replay(row, signal, now, recent)
             return
-        state, changes = signal.apply(before, first_seen(row, signal))
+        state, changes = signal.apply(before, first)
         after, elapsed = state.advance(now)
         self.add(row, after, changes + elapsed, seen=seen, append=signal.checkpoint(state))
 
@@ -221,7 +214,14 @@ class PresenceBatch:
             pending.pop(0)
         prefix = recent[:index]
         before = Observation('unknown', None)
-        first = first_seen(row, signal)
+        first = first_seen(row)
+        if signal.positive and (not first or signal.at < first):
+            # A legacy last_activity has no checkpoint. Preserve that confirmation
+            # only when an older real observation moves the start of the timeline.
+            if first and all(event.at != first for event in pending):
+                pending.append(Signal(first, 'return', None))
+                pending.sort(key=lambda event: event.at)
+            first = signal.at
         if prefix:
             at, _, _, status, lost, expires = prefix[-1]
             before = Observation(status, at, lost, expires)
@@ -266,30 +266,6 @@ class PresenceBatch:
             previous = [entry for block in blocks.get(oid, []) for entry in block[:-1]]
             self.replay(row, signal, now, previous + points(row['presence_recent']))
 
-    async def commit(self, db: AsyncDatabase, session: AsyncClientSession) -> None:
-        signals = SignalRepository(db)
-        if self.delayed:
-            await self.repair(signals, session)
-        if self.seed:
-            await PresenceRepository(db).seed_first_activity(self.seed, session)
-        await signals.append(self.archive, session)
-        groups = []
-        for (delta, seen, append, replace_recent), ids in self.updates.items():
-            fields = dict(delta)
-            update: dict[str, Any] = {}
-            if replace_recent is not None:
-                fields['presence_recent'] = list(replace_recent)
-            if fields:
-                update['$set'] = fields
-            if seen:
-                update['$max'] = {'last_activity': seen}
-                update['$min'] = {'presence_first': seen}
-            if append:
-                update['$push'] = {'presence_recent': {'$each': [list(append)], '$slice': -RECENT}}
-            groups.append((ids, update))
-        await PresenceRepository(db).update_presence(groups, session)
-        await PeriodRepository(db).replace_tails(self.rewinds, self.changes, session)
-
 
 def response_deadline(before: Observation, persistent: bool, at: datetime) -> datetime | None:
     if persistent and before.status == 'online' and before.expires is None:
@@ -297,94 +273,124 @@ def response_deadline(before: Observation, persistent: bool, at: datetime) -> da
     return max(at + timedelta(seconds=SETTINGS.minion_inactive_period), before.expires or at)
 
 
-async def observe(
-    db: AsyncDatabase,
-    name: str,
-    at: datetime,
-    present: list[str],
-    *,
-    full: bool = False,
-    lost: list[str] | None = None,
-    response: bool = False,
-) -> None:
-    # Compare deliveries at BSON datetime precision, including retries of the same event.
-    at = utc(at).replace(microsecond=at.microsecond // 1000 * 1000)
-    now = utc_now()
-    if at > now + RECONNECT:
-        return
-    positives = set(present)
+@dataclass(frozen=True)
+class PresenceService:
+    masters: MasterRepository
+    clients: PresenceRepository
+    periods: PeriodRepository
+    signals: SignalRepository
 
-    async def record(tx: MongoTransaction) -> None:
-        masters = MasterRepository(db)
-        master = await masters.observation_source(name, tx.session)
-        if not master or (master.get('created') and at < utc(master['created'])):
+    async def history(self, mid: ObjectId, window: Window, session: AsyncClientSession) -> History:
+        deadline, offline_from = await self.clients.deadlines(mid, session=session)
+        return await self.periods.history('minion', mid, window, deadline, offline_from, session=session)
+
+    async def forget(self, ids: list[ObjectId], names: list[tuple[str, str]], session: AsyncClientSession) -> None:
+        await self.signals.detach(ids, session)
+        await self.signals.remember_removal(names, session)
+        await self.periods.delete_many({'kind': 'minion', 'subject_id': {'$in': ids}}, session=session)
+
+    async def _commit(self, batch: PresenceBatch, session: AsyncClientSession) -> None:
+        if batch.delayed:
+            await batch.repair(self.signals, session)
+        if batch.seed:
+            await self.clients.seed_first_activity(batch.seed, session)
+        await self.signals.append(batch.archive, session)
+        await self.clients.update_presence(batch.updates, session)
+        await self.periods.replace_tails(batch.rewinds, batch.changes, session)
+
+    async def observe(
+        self,
+        name: str,
+        at: datetime,
+        present: list[str],
+        *,
+        full: bool = False,
+        lost: list[str] | None = None,
+        response: bool = False,
+    ) -> None:
+        # Compare deliveries at BSON datetime precision, including retries of the same event.
+        at = utc(at).replace(microsecond=at.microsecond // 1000 * 1000)
+        now = utc_now()
+        if at > now + RECONNECT:
             return
-        trusted, expires = observation_policy(await options_at(db, master, at, tx.session), at)
-        persistent = trusted and expires is None
-        reply: SignalKind = 'tcp_return' if persistent else 'return'
+        positives = set(present)
+
+        async def record(tx: MongoTransaction) -> None:
+            source = await self.masters.observation_source(name, at, tx.session)
+            if not source:
+                return
+            master_id, options = source
+            trusted, expires = observation_policy(options, at)
+            persistent = trusted and expires is None
+            reply: SignalKind = 'tcp_return' if persistent else 'return'
+            query: dict[str, Any] = {'master': name}
+            if not (trusted and full):
+                losses = lost if trusted or not options else None
+                query['minion_id'] = {'$in': present + (losses or [])}
+            if full:
+                await self.masters.record_presence_time(master_id, at, tx.session)
+            batch = PresenceBatch()
+            async for row in self.clients.observations(query, tx.session):
+                name_id = row['minion_id']
+                registration = row.get('presence_registration') or row.get('created')
+                if registration and at < utc(registration):
+                    continue
+                kind: SignalKind = 'missing' if full else 'lost'
+                if name_id in positives:
+                    kind = reply if response else 'present'
+                elif not options:
+                    # The transport at the time of this loss can no longer be verified.
+                    kind = 'gap'
+                batch.record(row, Signal(at, kind, expires), now)
+            await self._commit(batch, tx.session)
+
+        await transact(record)
+
+    async def pause_observations(
+        self, name: str, at: datetime, session: AsyncClientSession, targets: list[str] | None = None
+    ) -> None:
         query: dict[str, Any] = {'master': name}
-        if not (trusted and full):
-            query['minion_id'] = {'$in': present + ((lost or []) if trusted else [])}
-        if full:
-            await masters.record_presence_time(master['_id'], at, tx.session)
+        if targets is not None:
+            query['minion_id'] = {'$in': targets}
         batch = PresenceBatch()
-        async for row in PresenceRepository(db).observations(query, tx.session):
-            name_id = row['minion_id']
+        now = utc_now()
+        at = utc(at).replace(microsecond=at.microsecond // 1000 * 1000)
+        async for row in self.clients.observations(query, session):
             registration = row.get('presence_registration') or row.get('created')
-            if registration and at < utc(registration):
-                continue
-            kind: SignalKind = 'missing' if full else 'lost'
-            if name_id in positives:
-                kind = reply if response else 'present'
-            batch.record(row, Signal(at, kind, expires), now)
-        await batch.commit(db, tx.session)
+            if not registration or at >= utc(registration):
+                batch.record(row, Signal(at, 'gap', None), now)
+        await self._commit(batch, session)
 
-    await transact(record)
+    async def lost_observation(self, name: str, data: dict[str, Any], *, full: bool) -> None:
+        """Only a known dropped event interrupts observations. A failed master ping does not."""
+        try:
+            at = utc(datetime.fromisoformat(data['_stamp']))
+        except (KeyError, ValueError, TypeError):
+            at = utc_now()
+        targets = None if full else [*(data.get('new') or []), *(data.get('lost') or [])]
 
+        async def interrupt(tx: MongoTransaction) -> None:
+            await self.pause_observations(name, min(at, utc_now()), tx.session, targets)
 
-async def pause_observations(
-    db: AsyncDatabase, name: str, at: datetime, session: AsyncClientSession, targets: list[str] | None = None
-) -> None:
-    query: dict[str, Any] = {'master': name}
-    if targets is not None:
-        query['minion_id'] = {'$in': targets}
-    batch = PresenceBatch()
-    now = utc_now()
-    at = utc(at).replace(microsecond=at.microsecond // 1000 * 1000)
-    async for row in PresenceRepository(db).observations(query, session):
-        registration = row.get('presence_registration') or row.get('created')
-        if not registration or at >= utc(registration):
-            batch.record(row, Signal(at, 'gap', None), now)
-    await batch.commit(db, session)
+        await transact(interrupt)
 
+    async def expire(self) -> None:
+        now = utc_now()
+        query = {'$or': [{'presence_lost': {'$lte': now - RECONNECT}}, {'presence_expires': {'$lte': now}}]}
 
-async def lost_observation(db: AsyncDatabase, name: str, data: dict[str, Any], *, full: bool) -> None:
-    """Only a known dropped event interrupts observations. A failed master ping does not."""
-    try:
-        at = utc(datetime.fromisoformat(data['_stamp']))
-    except (KeyError, ValueError, TypeError):
-        at = utc_now()
-    targets = None if full else [*(data.get('new') or []), *(data.get('lost') or [])]
+        async def sweep(tx: MongoTransaction) -> None:
+            batch = PresenceBatch()
+            async for row in self.clients.observations(query, tx.session, limit=1000):
+                before = Observation.read(row)
+                after, changes = before.advance(now)
+                if after != before:
+                    batch.add(row, after, changes)
+            await self._commit(batch, tx.session)
 
-    async def interrupt(tx: MongoTransaction) -> None:
-        await pause_observations(db, name, min(at, utc_now()), tx.session, targets)
-
-    await transact(interrupt)
+        if await self.clients.has_due(query):
+            await transact(sweep)
 
 
-async def expire(db: AsyncDatabase) -> None:
-    now = utc_now()
-    query = {'$or': [{'presence_lost': {'$lte': now - RECONNECT}}, {'presence_expires': {'$lte': now}}]}
-
-    async def sweep(tx: MongoTransaction) -> None:
-        batch = PresenceBatch()
-        async for row in clients.observations(query, tx.session, limit=1000):
-            before = Observation.read(row)
-            after, changes = before.advance(now)
-            if after != before:
-                batch.add(row, after, changes)
-        await batch.commit(db, tx.session)
-
-    clients = PresenceRepository(db)
-    if await clients.has_due(query):
-        await transact(sweep)
+def get_presence_service(masters: Annotated[MasterRepository, Depends(get_master_repository)]) -> PresenceService:
+    db = masters.collection.database
+    return PresenceService(masters, PresenceRepository(db), PeriodRepository(db), SignalRepository(db))

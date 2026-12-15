@@ -39,7 +39,7 @@ class BaseJobMessageHandler[JobModel: JobForSaltHandlerBaseSchema](BaseMessageHa
         job = await self.get_job(jid=jid, master_id=master_id, data=normalized_data)
 
         process_metrics_task = None
-        if self.can_process_metrics():
+        if normalized_data.get('stamp') is not None and self.can_process_metrics():
             process_metrics_task = asyncio.create_task(
                 self.process_metrics(match, master_id, tag, normalized_data.copy(), source=job.source)
             )

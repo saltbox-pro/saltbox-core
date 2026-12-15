@@ -8,8 +8,10 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.operations import _IndexKeyHint
 
+from saltbox_core.masters.repositories.configuration import MasterConfigurationRepository
 from saltbox_core.masters.schemas.master_schemas import MasterModel
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_condition, get_not_active_condition
+from saltbox_core.monitoring.periods import utc
 from saltbox_core.monitoring.timing import LEASE
 from saltbox_sdk.db.mongo.aggregations import (
     AbstractAggregationStage,
@@ -35,6 +37,8 @@ class MinionsActivityGroupStage(AbstractAggregationStage):
         }
 
 
+PRESENCE_MODE_KEYS = ('transport', 'presence_events', 'minion_data_cache')
+
 MINIONS_STATS_STAGES: list[AbstractAggregationStage] = [
     LookupAggregationStage(
         from_collection='minions',
@@ -45,6 +49,10 @@ MINIONS_STATS_STAGES: list[AbstractAggregationStage] = [
     ),
     UnwindAggregationStage(path='$minions_stats', preserve_null_and_empty_arrays=True),
 ]
+
+
+def observation_query(name: str, at: datetime) -> dict[str, Any]:
+    return {'master_id': name, 'status': 'accepted', '$or': [{'created': None}, {'created': {'$lte': at}}]}
 
 
 def due_query(now: datetime) -> dict[str, Any]:
@@ -100,12 +108,43 @@ class MasterRepository(BaseMongoRepository[MasterModel]):
             or {}
         )
 
-    async def observation_source(self, name: str, session: AsyncClientSession) -> dict[str, Any] | None:
-        return await self.collection.find_one(
-            {'master_id': name, 'status': 'accepted'},
-            {'configuration.confirmed_at': 1, 'configuration.snapshot.running.salt': 1, 'created': 1},
-            session=session,
+    async def observation_source(
+        self, name: str, at: datetime, session: AsyncClientSession
+    ) -> tuple[ObjectId, dict[str, Any]] | None:
+        eligible = [{'applied_at': {'$lte': at}}, {'saved_at': {'$lte': at}}]
+        fields = {f'snapshot.running.salt.{key}': 1 for key in (*PRESENCE_MODE_KEYS, 'loop_interval')}
+        lookup = LookupAggregationStage(
+            from_collection=MasterConfigurationRepository.Meta.collection_name,
+            local_field='_id',
+            foreign_field='controller_id',
+            pipeline=[
+                {'$match': {'$or': eligible}},
+                {'$sort': {'revision': -1}},
+                {'$limit': 2},
+                {'$project': {'applied_at': 1, **fields}},
+            ],
+            as_field='versions',
         )
+        pipeline: list[dict[str, Any]] = [
+            {'$match': observation_query(name, at)},
+            {'$project': {'configuration.confirmed_at': 1}},
+            lookup.render_stage(),
+        ]
+        rows = await (await self.collection.aggregate(pipeline, session=session)).to_list()
+        if not rows:
+            return None
+        master = rows[0]
+        versions = master['versions']
+        if not versions or not (master.get('configuration') or {}).get('confirmed_at'):
+            return master['_id'], {}
+        current = versions[0]
+        options = current['snapshot']['running']['salt']
+        if current.get('applied_at') and utc(current['applied_at']) > at:
+            # Confirmation replaced the running values in this version. Never
+            # extend an old TCP session across an uncertain transport change.
+            previous = versions[1]['snapshot']['running']['salt'] if len(versions) > 1 else {}
+            options = previous if all(previous.get(k) == options.get(k) for k in PRESENCE_MODE_KEYS) else {}
+        return master['_id'], options
 
     async def record_presence_time(self, oid: ObjectId, at: datetime, session: AsyncClientSession) -> None:
         await self.collection.update_one({'_id': oid}, {'$max': {'last_presence_at': at}}, session=session)

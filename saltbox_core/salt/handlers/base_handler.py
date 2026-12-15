@@ -18,6 +18,15 @@ from saltbox_sdk.db.schemas_base import SYSTEM_SHORT_USER, Source
 MessageDataType = dict[str, Any]
 
 
+def event_time(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        return datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+
+
 class BaseMessageHandler(abc.ABC):
     """
     A base class for handling salt.box messages
@@ -68,6 +77,9 @@ class BaseMessageHandler(abc.ABC):
         if not self.is_should_create_minions(data):
             return
 
+        stamp = event_time(data.get('_stamp'))
+        if stamp is None:
+            return
         minion_ids = self.extract_minion_ids(match=match, master_id=master_id, data=data)
         if not minion_ids:
             return
@@ -75,7 +87,7 @@ class BaseMessageHandler(abc.ABC):
         created_ids, existing_ids_needing_grains = await self.minion_service.create_missing(
             master_id=master_id,
             minion_ids=minion_ids,
-            stamp=datetime.fromisoformat(data['_stamp']) if data.get('_stamp') else None,
+            stamp=stamp,
         )
 
         if not self.is_should_request_grains(data):

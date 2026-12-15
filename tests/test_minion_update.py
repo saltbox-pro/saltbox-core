@@ -8,7 +8,7 @@ from saltbox_core.minion_collections.repositories.collection import CollectionRe
 from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
 from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
 
 pytestmark = pytest.mark.asyncio
@@ -19,7 +19,7 @@ def minion_service(mocked_db):
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
 
-    return MinionService(
+    return get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
         )
@@ -90,12 +90,32 @@ async def test_process_grains_sets_last_activity(minion_service, mocked_db):
     assert mocked_db['minions'].collection.find_one({'minion_id': 'new'})['last_activity'] is not None
 
 
+async def test_delayed_grains_are_bound_to_the_registration(minion_service, mocked_db):
+    old = datetime(2026, 1, 1, tzinfo=UTC)
+    registration = datetime(2026, 1, 2, tzinfo=UTC)
+    created = datetime(2026, 1, 3, tzinfo=UTC)
+    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
+    assert not await mocked_db['minions'].find_one({'minion_id': 'same'})
+
+    oid = await _create_minion(mocked_db, 'same', grains={'os': 'new'})
+    await mocked_db['minions'].update_one({'_id': oid}, {'$set': {'created': created}})
+    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
+    assert _minion(mocked_db, oid)['grains']['os'] == 'new'
+    await mocked_db['minions'].update_one({'_id': oid}, {'$set': {'presence_registration': registration}})
+    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
+    assert _minion(mocked_db, oid)['grains']['os'] == 'new'
+
+    await minion_service.process_grains('master1', 'same', {'os': 'current'}, stamp=registration)
+    assert _minion(mocked_db, oid)['grains']['os'] == 'current'
+    assert _minion(mocked_db, oid)['last_activity'] is None
+
+
 @pytest.mark.parametrize(('gateway', 'address'), [(False, None), (True, None), ('192.0.2.1', '192.0.2.1')])
 async def test_job_grains_accept_gateway_flags_without_changing_raw_return(minion_service, mocked_db, gateway, address):
     oid = await _create_minion(mocked_db, 'existing')
     grains = {'id': 'existing', 'ip4_gw': gateway, 'ip_gw': bool(gateway)}
 
-    await minion_service.process_grains('master1', 'existing', grains, record_activity=False)
+    await minion_service.process_grains('master1', 'existing', grains, stamp=datetime.now(UTC))
 
     row = _minion(mocked_db, oid)
     assert row['grains']['ip4_gw'] == address

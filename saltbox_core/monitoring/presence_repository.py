@@ -1,6 +1,6 @@
 from datetime import datetime
 from hashlib import sha256
-from typing import Any, ClassVar
+from typing import Any, ClassVar, NamedTuple
 
 from bson import ObjectId
 from pymongo import UpdateMany
@@ -12,6 +12,7 @@ from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
 from saltbox_sdk.db.mongo.schemas_base import IDMixin
 from saltbox_sdk.utilities.helpers import utc_now
 
+RECENT = 32
 PROJECTION = {
     '_id': 1,
     'master': 1,
@@ -29,6 +30,13 @@ PROJECTION = {
 }
 
 
+class PresenceUpdate(NamedTuple):
+    fields: tuple[tuple[str, Any], ...]
+    seen: datetime | None
+    append: tuple[Any, ...]
+    replace_recent: tuple[Any, ...] | None
+
+
 class PresenceRepository(BaseMongoRepository[IDMixin]):
     """Narrow projection of minions shared by the Salt event handler and expiry worker."""
 
@@ -44,20 +52,30 @@ class PresenceRepository(BaseMongoRepository[IDMixin]):
             {'_id': {'$in': ids}}, [{'$set': {'presence_first': '$last_activity'}}], session=session
         )
 
-    async def update_presence(
-        self, groups: list[tuple[list[ObjectId], dict[str, Any]]], session: AsyncClientSession
-    ) -> None:
-        if groups:
-            await self.collection.bulk_write(
-                [UpdateMany({'_id': {'$in': ids}}, update) for ids, update in groups], ordered=False, session=session
-            )
+    async def update_presence(self, groups: dict[PresenceUpdate, list[ObjectId]], session: AsyncClientSession) -> None:
+        requests = []
+        for change, ids in groups.items():
+            fields = dict(change.fields)
+            update: dict[str, Any] = {}
+            if change.replace_recent is not None:
+                fields['presence_recent'] = list(change.replace_recent)
+            if fields:
+                update['$set'] = fields
+            if change.seen:
+                update['$max'] = {'last_activity': change.seen}
+                update['$min'] = {'presence_first': change.seen}
+            if change.append:
+                update['$push'] = {'presence_recent': {'$each': [list(change.append)], '$slice': -RECENT}}
+            requests.append(UpdateMany({'_id': {'$in': ids}}, update))
+        if requests:
+            await self.collection.bulk_write(requests, ordered=False, session=session)
 
     async def has_due(self, query: dict[str, Any]) -> bool:
         return await self.collection.find_one(query, {'_id': 1}) is not None
 
-    async def deadlines(self, oid: ObjectId) -> tuple[datetime | None, datetime | None]:
+    async def deadlines(self, oid: ObjectId, *, session: AsyncClientSession) -> tuple[datetime | None, datetime | None]:
         # A stopped expiry worker must not extend an online period indefinitely.
-        row = await self.collection.find_one({'_id': oid}, {'presence_expires': 1, 'presence_lost': 1})
+        row = await self.collection.find_one({'_id': oid}, {'presence_expires': 1, 'presence_lost': 1}, session=session)
         cutoff = utc(row['presence_expires']) if row and row.get('presence_expires') else None
         lost = utc(row['presence_lost']) if row and row.get('presence_lost') else None
         if lost and lost + RECONNECT <= utc_now() and (not cutoff or lost + RECONNECT < cutoff):

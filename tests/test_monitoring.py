@@ -124,23 +124,41 @@ def database(mocked_db, mocker):
     return mocked_db
 
 
+@pytest.fixture
+def monitor(database):
+    return presence.get_presence_service(presence.MasterRepository(database))
+
+
+async def configure(database, options):
+    result = await database.master.insert_one(
+        {'master_id': 'a', 'status': 'accepted', 'configuration': {'confirmed_at': START, 'revision': 1}}
+    )
+    await database['master_configurations'].insert_one(
+        {
+            'controller_id': result.inserted_id,
+            'revision': 1,
+            'applied_at': START,
+            'snapshot': {'running': {'salt': options}},
+        }
+    )
+
+
 @pytest.mark.asyncio
-async def test_empty_list_response_duplicate_and_pause(database):
+async def test_empty_list_response_duplicate_and_pause(database, monitor):
     options = {'transport': 'zeromq', 'presence_events': True, 'loop_interval': 120, 'minion_data_cache': True}
-    config = {'confirmed_at': START, 'snapshot': {'running': {'salt': options}}}
-    await database.master.insert_one({'master_id': 'a', 'status': 'accepted', 'configuration': config})
+    await configure(database, options)
     for name in ['a', 'b']:
         await database.minions.insert_one({'master': name, 'minion_id': 'same'})
     for _ in range(2):
-        await presence.observe(database, 'a', at(1.123456), ['same'], full=True)
-    await presence.observe(database, 'a', at(10), [], full=True)
-    await presence.observe(database, 'a', at(15), ['same'], response=True)
-    await presence.observe(database, 'a', at(12), [], lost=['same'])
+        await monitor.observe('a', at(1.123456), ['same'], full=True)
+    await monitor.observe('a', at(10), [], full=True)
+    await monitor.observe('a', at(15), ['same'], response=True)
+    await monitor.observe('a', at(12), [], lost=['same'])
     row = await database.minions.find_one({'master': 'a'})
     assert presence.Observation.read(row) == Observation('online', at(15), expires=at(310))
     assert 'presence_status' not in await database.minions.find_one({'master': 'b'})
-    await presence.observe(database, 'a', at(20), [], lost=['same'])
-    await presence.pause_observations(database, 'a', at(25), None)
+    await monitor.observe('a', at(20), [], lost=['same'])
+    await monitor.pause_observations('a', at(25), None)
     periods = list(database['availability_periods'].collection.find())
     assert len(periods) == 1
     assert periods[0]['status'] == 'online'
@@ -151,15 +169,19 @@ async def test_empty_list_response_duplicate_and_pause(database):
 
 @pytest.mark.asyncio
 async def test_concurrent_ping_and_late_result(database, mocker):
+    from saltbox_core.masters.repositories.master_repository import MasterRepository
+    from saltbox_core.masters.services.master_service import get_master_service
+
     await database.master.insert_one({'master_id': 'a', 'status': 'accepted'})
+    service = get_master_service(MasterRepository(database))
 
     async def reject_during_ping(name):
-        assert await controllers.check_one(database, name, manual=True) == 'pending'
+        assert await service.ping_accepted() == {name: 'pending'}
         await database.master.update_one({'master_id': name}, {'$set': {'status': 'rejected', 'ping_token': None}})
         return 'succeed'
 
     ping = mocker.patch.object(controllers, 'ping', side_effect=reject_during_ping)
-    assert await controllers.check_one(database, 'a', manual=False) == 'unknown'
+    assert await service.ping_due('a') == 'unknown'
     ping.assert_awaited_once()
     assert await database['availability_periods'].count_documents({}) == 0
 
@@ -174,19 +196,18 @@ def test_future_window_and_server_cutoff(mocker):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('order', ['AB', 'BA'])
 @pytest.mark.parametrize('reason', ['lost', 'expiry', 'exact_expiry'])
-async def test_batch_closes_previous_period_before_opening_return(database, order, reason):
+async def test_batch_closes_previous_period_before_opening_return(database, monitor, order, reason):
     options = {'transport': 'zeromq', 'presence_events': True, 'loop_interval': 8, 'minion_data_cache': True}
-    config = {'confirmed_at': START, 'snapshot': {'running': {'salt': options}}}
-    await database.master.insert_one({'master_id': 'a', 'status': 'accepted', 'configuration': config})
+    await configure(database, options)
     for name in order:
         await database.minions.insert_one({'master': 'a', 'minion_id': name})
 
-    await presence.observe(database, 'a', at(25), ['B'])
+    await monitor.observe('a', at(25), ['B'])
     if reason == 'lost':
-        await presence.observe(database, 'a', at(26), [], lost=['B'])
+        await monitor.observe('a', at(26), [], lost=['B'])
     returned = at(45 if reason == 'exact_expiry' else 46)
-    await presence.observe(database, 'a', returned, ['A', 'B'], full=True)
-    await presence.observe(database, 'a', returned, ['A', 'B'], full=True)
+    await monitor.observe('a', returned, ['A', 'B'], full=True)
+    await monitor.observe('a', returned, ['A', 'B'], full=True)
 
     row = await database.minions.find_one({'minion_id': 'B'})
     assert row['presence_status'] == 'online'
@@ -222,15 +243,12 @@ def test_largest_editable_interval_has_a_valid_deadline():
 @pytest.mark.asyncio
 async def test_lookup_past_options_in_transaction(database, mocker):
     session = object()
-    find = mocker.patch.object(
-        database['master_configuration_history'],
-        'find_one',
-        return_value={'snapshot': {'running': {'salt': {'loop_interval': 75}}}},
-    )
-    master = {'_id': 'controller', 'configuration': {'confirmed_at': at(75)}}
-    assert await presence.options_at(database, master, at(20), session) == {'loop_interval': 75}
-    assert find.await_args.kwargs['session'] is session
-    assert find.await_args.args[0] == {'controller_id': 'controller', 'confirmed_at': {'$lte': at(20)}}
+    await configure(database, {'loop_interval': 75, 'log_level': 'warning'})
+    read = mocker.spy(database.master, 'aggregate')
+    _, options = await presence.MasterRepository(database).observation_source('a', at(20), session)
+    assert options == {'loop_interval': 75}
+    read.assert_awaited_once()
+    assert read.await_args.kwargs['session'] is session
 
 
 @pytest.mark.asyncio
@@ -253,17 +271,16 @@ async def test_dispatch_and_expiry_are_independent(mocker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delay', [8, 15, 16])
-async def test_late_delivery_respects_reconnect_window(database, delay):
+async def test_late_delivery_respects_reconnect_window(database, monitor, delay):
     options = {'transport': 'tcp', 'presence_events': True}
-    config = {'confirmed_at': START, 'snapshot': {'running': {'salt': options}}}
-    await database.master.insert_one({'master_id': 'a', 'status': 'accepted', 'configuration': config})
+    await configure(database, options)
     await database.minions.insert_one({'master': 'a', 'minion_id': 'm'})
-    await presence.observe(database, 'a', at(1), ['m'])
-    await presence.observe(database, 'a', at(10), [], lost=['m'])
-    await presence.expire(database)
+    await monitor.observe('a', at(1), ['m'])
+    await monitor.observe('a', at(10), [], lost=['m'])
+    await monitor.expire()
     assert (await database.minions.find_one({'minion_id': 'm'}))['presence_status'] == 'offline'
     for _ in range(2):
-        await presence.observe(database, 'a', at(10 + delay), ['m'])
+        await monitor.observe('a', at(10 + delay), ['m'])
     periods = list(database['availability_periods'].collection.find().sort('started_at', 1))
     assert [p['status'] for p in periods] == (['online'] if delay < 15 else ['online', 'offline', 'online'])
     assert periods[0]['started_at'].replace(tzinfo=UTC) == at(1)
@@ -279,8 +296,7 @@ def test_late_ping_claim_keeps_first_missed_deadline():
 
 async def init_client(db, transport='tcp', **fields):
     opts = {'transport': transport, 'presence_events': True, 'loop_interval': 60, 'minion_data_cache': True}
-    config = {'confirmed_at': START, 'snapshot': {'running': {'salt': opts}}}
-    await db.master.insert_one({'master_id': 'a', 'status': 'accepted', 'configuration': config})
+    await configure(db, opts)
     return (await db.minions.insert_one({'master': 'a', 'minion_id': 'm', **fields})).inserted_id
 
 
@@ -294,12 +310,12 @@ def sequence(db, oid):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('transport', ['zeromq', 'tcp'])
 @pytest.mark.parametrize('order', ['0123', '0213', '0321', '0312', '0132', '0231'])
-async def test_history_uses_salt_time_even_after_more_confirmations(database, transport, order):
+async def test_history_uses_salt_time_even_after_more_confirmations(database, monitor, transport, order):
     oid = await init_client(database, transport)
     events = [(1, ['m']), (10, []), (28, ['m']), (33, ['m'])]
     for key in order + order:
         when, present = events[int(key)]
-        await presence.observe(database, 'a', at(when), present, full=True)
+        await monitor.observe('a', at(when), present, full=True)
     assert sequence(database, oid) == [('online', at(1), at(10)), ('offline', at(10), at(28)), ('online', at(28), None)]
     row = await database.minions.find_one({'_id': oid})
     assert presence.Observation.read(row).stamp == at(33)
@@ -308,13 +324,13 @@ async def test_history_uses_salt_time_even_after_more_confirmations(database, tr
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('delay', [7, 15, 16])
-async def test_delayed_job_return_fixes_closed_periods(database, delay):
+async def test_delayed_job_return_fixes_closed_periods(database, monitor, delay):
     oid = await init_client(database)
-    await presence.observe(database, 'a', at(1), ['m'])
-    await presence.observe(database, 'a', at(10), [], lost=['m'])
-    await presence.expire(database)
-    await presence.observe(database, 'a', at(33), ['m'])
-    await presence.observe(database, 'a', at(10 + delay), ['m'], response=True)
+    await monitor.observe('a', at(1), ['m'])
+    await monitor.observe('a', at(10), [], lost=['m'])
+    await monitor.expire()
+    await monitor.observe('a', at(33), ['m'])
+    await monitor.observe('a', at(10 + delay), ['m'], response=True)
     expected = (
         [('online', at(1), None)]
         if delay < 15
@@ -325,42 +341,42 @@ async def test_delayed_job_return_fixes_closed_periods(database, delay):
 
 
 @pytest.mark.asyncio
-async def test_delayed_return_after_expiry_does_not_revive_stale_client(database, mocker):
+async def test_delayed_return_after_expiry_does_not_revive_stale_client(database, monitor, mocker):
     oid = await init_client(database)
     mocker.patch.object(presence, 'utc_now', return_value=at(300))
-    await presence.observe(database, 'a', at(1), ['m'], response=True)
-    await presence.observe(database, 'a', at(51), ['m'], response=True)
+    await monitor.observe('a', at(1), ['m'], response=True)
+    await monitor.observe('a', at(51), ['m'], response=True)
     assert sequence(database, oid) == [('online', at(1), at(141))]
     assert presence.Observation.read(await database.minions.find_one({'_id': oid})).status == 'unknown'
 
 
 @pytest.mark.asyncio
-async def test_re_registration_never_adopts_earlier_signals(database):
+async def test_re_registration_never_adopts_earlier_signals(database, monitor):
     oid = await init_client(database, created=at(18))
-    await presence.observe(database, 'a', at(10), ['m'], response=True)
-    await presence.observe(database, 'a', at(12), ['m'], full=True)
+    await monitor.observe('a', at(10), ['m'], response=True)
+    await monitor.observe('a', at(12), ['m'], full=True)
     assert not sequence(database, oid)
-    await presence.observe(database, 'a', at(21), ['m'])
-    await presence.observe(database, 'a', at(1), ['m'])
+    await monitor.observe('a', at(21), ['m'])
+    await monitor.observe('a', at(1), ['m'])
     assert sequence(database, oid) == [('online', at(21), None)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('transport', ['tcp', 'zeromq'])
-async def test_confirmed_gap_keeps_newer_observations(database, transport):
+async def test_confirmed_gap_keeps_newer_observations(database, monitor, transport):
     oid = await init_client(database, transport)
-    await presence.observe(database, 'a', at(1), ['m'])
-    await presence.observe(database, 'a', at(24), ['m'])
-    await presence.pause_observations(database, 'a', at(17), None)
+    await monitor.observe('a', at(1), ['m'])
+    await monitor.observe('a', at(24), ['m'])
+    await monitor.pause_observations('a', at(17), None)
     assert sequence(database, oid) == [('online', at(1), at(17)), ('online', at(24), None)]
-    await presence.lost_observation(database, 'a', {'_stamp': at(28).isoformat(), 'lost': ['other']}, full=False)
+    await monitor.lost_observation('a', {'_stamp': at(28).isoformat(), 'lost': ['other']}, full=False)
     assert sequence(database, oid)[-1][-1] is None
-    await presence.lost_observation(database, 'a', {'_stamp': at(30).isoformat(), 'lost': ['m']}, full=False)
+    await monitor.lost_observation('a', {'_stamp': at(30).isoformat(), 'lost': ['m']}, full=False)
     assert sequence(database, oid)[-1][-1] == at(30)
 
 
 @pytest.mark.asyncio
-async def test_batch_groups_by_modified_fields_only(database, mocker):
+async def test_batch_groups_by_modified_fields_only(database, monitor, mocker):
     await init_client(
         database, presence_status='offline', presence_stamp=at(2), last_activity=at(1), presence_disconnected=at(1)
     )
@@ -376,7 +392,7 @@ async def test_batch_groups_by_modified_fields_only(database, mocker):
             }
         )
     bulk = mocker.spy(database.minions, 'bulk_write')
-    await presence.observe(database, 'a', at(22), [], full=True)
+    await monitor.observe('a', at(22), [], full=True)
     bulk.assert_awaited_once()
     operations = bulk.await_args.args[0]
     assert len(operations) == 1
@@ -385,39 +401,39 @@ async def test_batch_groups_by_modified_fields_only(database, mocker):
 
 
 @pytest.mark.asyncio
-async def test_loss_before_first_confirmation_is_unknown_in_both_orders(database):
+async def test_loss_before_first_confirmation_is_unknown_in_both_orders(database, monitor):
     oid = await init_client(database)
-    await presence.observe(database, 'a', at(30), ['m'])
-    await presence.observe(database, 'a', at(10), [], full=True)
+    await monitor.observe('a', at(30), ['m'])
+    await monitor.observe('a', at(10), [], full=True)
     assert sequence(database, oid) == [('online', at(30), None)]
-    await presence.observe(database, 'a', at(1), ['m'])
+    await monitor.observe('a', at(1), ['m'])
     assert sequence(database, oid) == [('online', at(1), at(10)), ('offline', at(10), at(30)), ('online', at(30), None)]
 
 
 @pytest.mark.asyncio
-async def test_lost_signal_after_a_stream_gap_cannot_extend_the_gap_as_offline(database):
+async def test_lost_signal_after_a_stream_gap_cannot_extend_the_gap_as_offline(database, monitor):
     oid = await init_client(database)
-    await presence.pause_observations(database, 'a', at(3), None)
-    await presence.observe(database, 'a', at(1), ['m'])
+    await monitor.pause_observations('a', at(3), None)
+    await monitor.observe('a', at(1), ['m'])
     assert sequence(database, oid) == [('online', at(1), at(3))]
-    await presence.observe(database, 'a', at(10), [], lost=['m'])
-    await presence.expire(database)
-    await presence.observe(database, 'a', at(17), ['m'], response=True)
+    await monitor.observe('a', at(10), [], lost=['m'])
+    await monitor.expire()
+    await monitor.observe('a', at(17), ['m'], response=True)
     assert sequence(database, oid) == [('online', at(1), at(3)), ('online', at(17), None)]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('sweep', [False, True])
-async def test_sweep_before_a_response_does_not_change_its_timeout(database, mocker, sweep):
+async def test_sweep_before_a_response_does_not_change_its_timeout(database, monitor, mocker, sweep):
     oid = await init_client(database)
     mocker.patch.object(presence, 'utc_now', return_value=at(10))
-    await presence.observe(database, 'a', at(1), ['m'])
-    await presence.observe(database, 'a', at(10), [], lost=['m'])
+    await monitor.observe('a', at(1), ['m'])
+    await monitor.observe('a', at(10), [], lost=['m'])
     if sweep:
         mocker.patch.object(presence, 'utc_now', return_value=at(25))
-        await presence.expire(database)
+        await monitor.expire()
     mocker.patch.object(presence, 'utc_now', return_value=at(121))
-    await presence.observe(database, 'a', at(28), ['m'], response=True)
+    await monitor.observe('a', at(28), ['m'], response=True)
     assert sequence(database, oid) == [
         ('online', at(1), at(10)),
         ('offline', at(10), at(28)),
@@ -426,31 +442,31 @@ async def test_sweep_before_a_response_does_not_change_its_timeout(database, moc
 
 
 @pytest.mark.asyncio
-async def test_repair_after_hot_window_overflow_preserves_distinct_clients(database, mocker):
+async def test_repair_after_hot_window_overflow_preserves_distinct_clients(database, monitor, mocker):
     mocker.patch.object(presence, 'utc_now', return_value=at(150))
     oid = await init_client(database)
     other = (await database.minions.insert_one({'master': 'a', 'minion_id': 'other'})).inserted_id
     for t in (1, *range(30, 124)):
-        await presence.observe(database, 'a', at(t), ['m', 'other'], full=True)
+        await monitor.observe('a', at(t), ['m', 'other'], full=True)
     for _ in range(2):
-        await presence.observe(database, 'a', at(10), [], lost=['m'])
+        await monitor.observe('a', at(10), [], lost=['m'])
         assert sequence(database, oid) == [
             ('online', at(1), at(10)),
             ('offline', at(10), at(30)),
             ('online', at(30), None),
         ]
-    await presence.observe(database, 'a', at(19), ['m'], response=True)
+    await monitor.observe('a', at(19), ['m'], response=True)
     assert sequence(database, oid) == [('online', at(1), None)]
     assert sequence(database, other) == [('online', at(1), None)]
     assert len((await database.minions.find_one({'_id': oid}))['presence_recent']) <= presence.RECENT
 
 
 @pytest.mark.asyncio
-async def test_initial_event_may_be_retried_for_its_own_registration_only(database):
+async def test_initial_event_may_be_retried_for_its_own_registration_only(database, monitor):
     oid = await init_client(database, created=at(31), presence_registration=at(30))
     for _ in range(2):
-        await presence.observe(database, 'a', at(30), ['m'], full=True)
-    await presence.observe(database, 'a', at(1), ['m'])
+        await monitor.observe('a', at(30), ['m'], full=True)
+    await monitor.observe('a', at(1), ['m'])
     assert sequence(database, oid) == [('online', at(30), None)]
 
 
@@ -477,28 +493,28 @@ async def test_exhausted_presence_event_retries_only_the_gap_marker(mocker):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('order', [(10, 30), (30, 10)])
-async def test_first_signal_keeps_legacy_activity_for_delayed_absences(database, order):
+async def test_first_signal_keeps_legacy_activity_for_delayed_absences(database, monitor, order):
     oid = await init_client(database, last_activity=at(1))
     for t in order:
-        await presence.observe(database, 'a', at(t), ['m'] if t == 30 else [], full=True)
+        await monitor.observe('a', at(t), ['m'] if t == 30 else [], full=True)
     assert sequence(database, oid) == [('offline', at(10), at(30)), ('online', at(30), None)]
 
 
 @pytest.mark.asyncio
-async def test_archive_reads_only_the_affected_suffix_and_detaches_deleted_subjects(database, mocker):
+async def test_archive_reads_only_the_affected_suffix_and_detaches_deleted_subjects(database, monitor, mocker):
     mocker.patch.object(presence, 'utc_now', return_value=at(250))
     oid = await init_client(database)
     other = (await database.minions.insert_one({'master': 'a', 'minion_id': 'other'})).inserted_id
     for t in range(1, 111):
-        await presence.observe(database, 'a', at(t), ['m', 'other'], full=True)
+        await monitor.observe('a', at(t), ['m', 'other'], full=True)
     blocks = database['presence_signals']
     original = list(blocks.collection.find().sort('until', 1))
     assert len(original) >= 4
     find = mocker.spy(blocks, 'find')
-    await presence.observe(database, 'a', at(75), ['m', 'other'], full=True)
+    await monitor.observe('a', at(75), ['m', 'other'], full=True)
     assert find.call_args.args[0]['until'] == {'$gte': at(75)}
     assert list(blocks.collection.find().sort('until', 1)) == original
-    await presence.pause_observations(database, 'a', at(75.5), None, ['m'])
+    await monitor.pause_observations('a', at(75.5), None, ['m'])
     assert sequence(database, oid) == [('online', at(1), at(75.5)), ('online', at(76), None)]
     assert sequence(database, other) == [('online', at(1), None)]
     assert blocks.collection.find_one({'_id': original[0]['_id']}) == original[0]
@@ -524,8 +540,143 @@ async def test_history_and_card_do_not_wait_for_expiry_worker(database, mocker, 
     assert card.presence_status == ('unknown' if expires == 20 else 'offline')
     assert card.is_not_active
     assert 'presence_lost' not in card.model_dump()
-    cutoff, offline = await presence.PresenceRepository(database).deadlines(oid)
+    cutoff, offline = await presence.PresenceRepository(database).deadlines(oid, session=None)
     rows = [{'status': 'online', 'started_at': at(1), 'ended_at': None}]
     chart = timeline(Window(start=at(1), end=at(40)), rows, cutoff, offline)
     expected = [('online', at(20)), ('unknown', at(40))] if expires == 20 else [('online', at(10)), ('offline', at(40))]
     assert [(p.status, p.ended_at) for p in chart.periods] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('boundary', [5, 10, 12, 20, 25])
+async def test_history_includes_only_intersecting_periods(database, boundary):
+    from saltbox_core.monitoring.periods import PeriodRepository
+
+    periods = PeriodRepository(database)
+    for start, end, status in [(0, 5, 'online'), (10, 20, 'offline'), (25, None, 'online')]:
+        await database['availability_periods'].insert_one(
+            {
+                'kind': 'minion',
+                'subject_id': 'm',
+                'started_at': at(start),
+                'ended_at': at(end) if end else None,
+                'status': status,
+            }
+        )
+    window = Window(start=at(boundary), end=at(35))
+    expected = timeline(window, list(database['availability_periods'].collection.find()))
+    assert await periods.history('minion', 'm', window, session=None) == expected
+
+
+@pytest.mark.asyncio
+async def test_first_pending_snapshot_uses_running_tcp(database, monitor, mocker):
+    oid = await init_client(database)
+    await database['master_configurations'].update_one(
+        {'revision': 1},
+        {'$set': {'applied_at': None, 'saved_at': START, 'snapshot.saved.bridge.expire': 120}},
+    )
+    mocker.patch.object(presence, 'utc_now', return_value=at(160))
+    await monitor.observe('a', at(1), ['m'])
+    assert sequence(database, oid) == [('online', at(1), None)]
+    await monitor.observe('a', at(121), [], lost=['m'])
+    assert sequence(database, oid) == [('online', at(1), at(121)), ('offline', at(121), None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order', [(10, 40), (40, 10)])
+async def test_legacy_presence_uses_observations_in_event_order(database, monitor, order):
+    oid = await init_client(database, last_activity=at(35))
+    for when in order:
+        await monitor.observe('a', at(when), ['m'])
+    assert sequence(database, oid) == [('online', at(10), None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order', [(5, 10), (10, 5), (5, 10, 40), (40, 10, 5), (10, 40, 5), (5, 40, 10)])
+async def test_old_salt_events_do_not_cancel_newer_legacy_activity(database, monitor, order):
+    oid = await init_client(database, last_activity=at(35))
+    for when in order:
+        if when == 10:
+            await monitor.observe('a', at(10), [], lost=['m'])
+        else:
+            await monitor.observe('a', at(when), ['m'])
+    row = await database.minions.find_one({'_id': oid})
+    assert row['presence_status'] == 'online'
+    assert row['last_activity'].replace(tzinfo=UTC) == at(max(35, *order))
+    assert sequence(database, oid) == [('online', at(5), at(10)), ('offline', at(10), at(35)), ('online', at(35), None)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('signal', ['lost', 'missing', 'gap'])
+async def test_old_absence_preserves_more_recent_legacy_activity(database, monitor, signal):
+    oid = await init_client(database, last_activity=at(35))
+    if signal == 'gap':
+        await monitor.pause_observations('a', at(10), None)
+    else:
+        await monitor.observe('a', at(10), [], full=signal == 'missing', lost=['m'])
+    row = await database.minions.find_one({'_id': oid})
+    assert 'presence_status' not in row
+    assert sequence(database, oid) == []
+
+
+@pytest.mark.asyncio
+async def test_first_gap_marks_legacy_minion_unknown(database, monitor):
+    oid = await init_client(database, last_activity=at(35))
+    await monitor.pause_observations('a', at(40), None)
+    row = await database.minions.find_one({'_id': oid})
+    assert row['presence_status'] == 'unknown'
+
+
+@pytest.mark.asyncio
+async def test_delayed_signal_between_transport_change_and_bridge_confirmation(database, monitor, mocker):
+    oid = await init_client(database)
+    master = await database.master.find_one({'master_id': 'a'})
+    options = {'transport': 'zeromq', 'presence_events': True, 'loop_interval': 60, 'minion_data_cache': True}
+    await database['master_configurations'].insert_one(
+        {
+            'controller_id': master['_id'],
+            'revision': 2,
+            'saved_at': at(10),
+            'applied_at': at(20),
+            'snapshot': {'running': {'salt': options, 'bridge': {'expire': 120}}},
+        }
+    )
+    mocker.patch.object(presence, 'utc_now', return_value=at(300))
+    await monitor.observe('a', at(11), ['m'])
+    row = await database.minions.find_one({'_id': oid})
+    assert row['presence_status'] == 'unknown'
+    assert sequence(database, oid)[0][2] is not None
+    _, confirmed = await monitor.masters.observation_source('a', at(20), None)
+    assert confirmed == options
+
+
+@pytest.mark.asyncio
+async def test_running_settings_follow_confirmation_not_save(database):
+    for revision, saved, applied, running, desired in [
+        (1, START, START, 60, 60),
+        (2, at(20), at(30), 120, 120),
+        (3, at(40), None, 120, 90),
+    ]:
+        await database['master_configurations'].insert_one(
+            {
+                'controller_id': 'controller',
+                'revision': revision,
+                'saved_at': saved,
+                'applied_at': applied,
+                'snapshot': {
+                    'running': {'salt': {'loop_interval': running}},
+                    'saved': {'salt': {'loop_interval': desired}},
+                },
+            }
+        )
+    await database.master.insert_one(
+        {
+            '_id': 'controller',
+            'master_id': 'a',
+            'status': 'accepted',
+            'configuration': {'revision': 3, 'confirmed_at': at(50)},
+        }
+    )
+    for second, value in [(-1, None), (0, 60), (29, 60), (30, 120), (70, 120)]:
+        _, options = await presence.MasterRepository(database).observation_source('a', at(second), None)
+        assert options.get('loop_interval') == value

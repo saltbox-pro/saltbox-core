@@ -129,7 +129,7 @@ async def test_grain_kind_is_detected_by_schema(grain, kind):
     repository.__prepare_query__ = AsyncMock(return_value={})
     repository.get_unique_grain_values.return_value = (0, [])
 
-    await MinionService(repository).get_unique_grain_values(f'grains.{grain}', {})
+    await MinionService(repository, presence=AsyncMock()).get_unique_grain_values(f'grains.{grain}', {})
 
     assert repository.get_unique_grain_values.call_args.kwargs['kind'] == kind
     assert repository.get_unique_grain_values.call_args.kwargs['grain'] == grain
@@ -139,7 +139,7 @@ async def test_grain_kind_is_detected_by_schema(grain, kind):
 async def test_not_grain_field_returns_empty():
     repository = AsyncMock()
 
-    result = await MinionService(repository).get_unique_grain_values('minion_id', {})
+    result = await MinionService(repository, presence=AsyncMock()).get_unique_grain_values('minion_id', {})
 
     assert result.total == 0
     assert result.data == []
@@ -181,7 +181,7 @@ def general_values_client():
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_collection_service] = lambda: collection_service
-    app.dependency_overrides[get_minion_service] = lambda: MinionService(repository)
+    app.dependency_overrides[get_minion_service] = lambda: MinionService(repository, presence=AsyncMock())
 
     with patch.object(MinionRepository, 'collection', _Collection(docs)), TestClient(app) as client:
         yield client, collection_service

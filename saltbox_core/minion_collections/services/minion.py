@@ -7,6 +7,10 @@ from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsync
 from pymongo.errors import BulkWriteError
 from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 
+from saltbox_core.masters.repositories.master_repository import (
+    get_master_repository,
+    observation_query,
+)
 from saltbox_core.minion_collections.exceptions import (
     MinionHasBeenActiveException,
     MinionMergeConflictException,
@@ -28,11 +32,11 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
-from saltbox_core.monitoring.periods import History, PeriodRepository, Window
-from saltbox_core.monitoring.presence import expire, observe
-from saltbox_core.monitoring.presence_repository import PresenceRepository, SignalRepository
+from saltbox_core.monitoring.periods import History, Window
+from saltbox_core.monitoring.presence import PresenceService, get_presence_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
+from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService, ProjectionModel
 from saltbox_sdk.utilities.helpers import utc_now
@@ -73,14 +77,19 @@ def _get_static_manual_categories(extra_static: dict[str, dict[str, list[dict[st
 
 
 class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreateSchema, MinionUpdateSchema]):
+    def __init__(self, repo: MinionRepository, presence: PresenceService) -> None:
+        super().__init__(repo)
+        self.presence = presence
+
     async def activity_history(self, mid: PyObjectId, collection: CollectionModel, window: Window) -> History:
-        await self.get_in_collection(mid, collection, projection_model=EmptyModel)
-        db = self.repo.collection.database
-        deadline, offline_from = await PresenceRepository(db).deadlines(mid)
-        return await PeriodRepository(db).history('minion', mid, window, deadline, offline_from)
+        async def read(tx: MongoTransaction) -> History:
+            await self.get_in_collection(mid, collection, projection_model=EmptyModel, session=tx.session)
+            return await self.presence.history(mid, window, tx.session)
+
+        return await transact(read)
 
     async def expire_observations(self) -> None:
-        await expire(self.repo.collection.database)
+        await self.presence.expire()
 
     async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
@@ -91,12 +100,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             deleted_count = await self.repo.delete_many(query, session=session)
             await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
             await self.repo.delete_task_and_policy_links(minion_ids, session=session)
-            signals = SignalRepository(self.repo.collection.database)
-            await signals.detach(list(minion_ids), session)
-            await signals.remember_removal([(row.master, row.minion_id) for row in minions], session)
-            await PeriodRepository(self.repo.collection.database).delete_many(
-                {'kind': 'minion', 'subject_id': {'$in': minion_ids}}, session=session
-            )
+            await self.presence.forget(list(minion_ids), [(row.master, row.minion_id) for row in minions], session)
 
         for minion in minions:
             await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore
@@ -215,13 +219,18 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             return await self.get(query=query)
 
     async def get_in_collection(
-        self, minion_id: PyObjectId, collection: CollectionModel | None, *, projection_model: type[ProjectionModel]
+        self,
+        minion_id: PyObjectId,
+        collection: CollectionModel | None,
+        *,
+        projection_model: type[ProjectionModel],
+        session: MongoAsyncClientSession | None = None,
     ) -> ProjectionModel:
         query: dict[str, Any] = {'_id': minion_id}
         if collection is not None and collection.full_query:
             query = {'$and': [query, collection.full_query]}
 
-        return await self.get(query=query, projection_model=projection_model)
+        return await self.get(query=query, projection_model=projection_model, session=session)
 
     async def get_unique_grain_values(
         self, field: str, query: dict[str, Any], skip: int = 0, limit: int | None = None
@@ -270,9 +279,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         response: bool = False,
     ) -> None:
         if stamp is not None:
-            await observe(
-                self.repo.collection.database, master_id, stamp, minions, full=full, lost=lost, response=response
-            )
+            await self.presence.observe(master_id, stamp, minions, full=full, lost=lost, response=response)
             return
         await self.bulk_update(
             query={'master': master_id, 'minion_id': {'$in': minions}},
@@ -286,18 +293,15 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             {'master': master_id, 'minion_id': {'$in': minion_ids}}, projection_model=MinionForGrainsRequestSchema
         )
 
-        existing_ids = set()
-        existing_ids_needing_grains = []
-        for minion in minions:
-            existing_ids.add(minion.minion_id)
-            if minion.last_activity is None or minion.grains.id is None:
-                existing_ids_needing_grains.append(minion.minion_id)
-
+        existing_ids = {minion.minion_id for minion in minions}
+        existing_ids_needing_grains = [minion.minion_id for minion in minions if minion.needs_grains(stamp)]
         created_ids = [name for name in dict.fromkeys(minion_ids) if name not in existing_ids]
+        if stamp and (created_ids or existing_ids_needing_grains):
+            if not await self.presence.masters.exists(observation_query(master_id, stamp)):
+                return [], []
         if created_ids and stamp:
             # A delayed message must not recreate a removed minion and seed it with old activity.
-            signals = SignalRepository(self.repo.collection.database)
-            created_ids = await signals.eligible(master_id, created_ids, stamp)
+            created_ids = await self.presence.signals.eligible(master_id, created_ids, stamp)
         if not created_ids:
             return [], existing_ids_needing_grains
 
@@ -316,25 +320,27 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         return created_ids, existing_ids_needing_grains
 
     async def process_grains(
-        self, master_id: str, minion_id: str, grains: dict[str, Any], *, record_activity: bool = True
+        self, master_id: str, minion_id: str, grains: dict[str, Any], *, stamp: datetime | None = None
     ) -> None:
         # Salt reports a flag when no gateway address is available. Keep the raw job return intact.
         if isinstance(grains.get('ip4_gw'), bool):
             grains = {**grains, 'ip4_gw': None}
+        validated = GrainsSchema.model_validate(grains).model_dump(by_alias=True)
+        if stamp is not None:
+            # Job returns use create_missing and record presence separately at the Salt timestamp.
+            await self.repo.update_registered_grains(master_id, minion_id, validated, stamp=stamp)
+            return
         try:
             await self.update(
                 query={'master': master_id, 'minion_id': minion_id},
-                data={
-                    'grains': GrainsSchema.model_validate(grains).model_dump(by_alias=True),
-                    **({'last_activity': utc_now()} if record_activity else {}),
-                },
+                data={'grains': validated, 'last_activity': utc_now()},
             )
         except ObjectNotFoundException:
             minion_obj = {
                 'minion_id': minion_id,
                 'master': master_id,
                 'grains': grains,
-                **({'last_activity': utc_now()} if record_activity else {}),
+                'last_activity': utc_now(),
             }
             await self.create(data=MinionCreateSchema.model_validate(minion_obj).model_dump(by_alias=True))
 
@@ -363,7 +369,8 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
 def get_minion_service(
     repo: Annotated[MinionRepository, Depends(get_minion_repository)],
 ) -> MinionService:
-    return MinionService(repo)
+    masters = get_master_repository(repo.collection.database)
+    return MinionService(repo, presence=get_presence_service(masters))
 
 
 MinionServiceDependency = Annotated[MinionService, Depends(get_minion_service)]

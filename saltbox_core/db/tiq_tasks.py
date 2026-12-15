@@ -28,13 +28,13 @@ class _NotifyServicesStoreSingleton:
         from saltbox_core.jobs.services.job_return_service import JobReturnService
         from saltbox_core.jobs.services.job_services import JobService
         from saltbox_core.masters.repositories.master_repository import MasterRepository
-        from saltbox_core.masters.services.master_service import MasterService
+        from saltbox_core.masters.services.master_service import get_master_service
         from saltbox_core.minion_collections.repositories.collection import CollectionRepository
         from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
         from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
         from saltbox_core.minion_collections.repositories.minion import MinionRepository
         from saltbox_core.minion_collections.services.collection import CollectionService
-        from saltbox_core.minion_collections.services.minion import MinionService
+        from saltbox_core.minion_collections.services.minion import get_minion_service
         from saltbox_core.task_templates.repositories.template import TaskTemplateRepository
         from saltbox_core.task_templates.services.template import TaskTemplateService
         from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
@@ -56,7 +56,7 @@ class _NotifyServicesStoreSingleton:
         mongo_db = get_mongo_db()
 
         master_repository = MasterRepository(database=mongo_db)
-        master_service = MasterService(repo=master_repository)
+        master_service = get_master_service(repo=master_repository)
         job_return_repository = JobReturnRepository(database=mongo_db, rdb=rdb)
         job_return_service = JobReturnService(repo=job_return_repository, rdb=rdb)
         job_repository = JobRepository(database=mongo_db)
@@ -72,7 +72,7 @@ class _NotifyServicesStoreSingleton:
             extra_data_repository=extra_data_repository,
             collection_repository=collection_repository,
         )
-        minion_service = MinionService(repo=minion_repository)
+        minion_service = get_minion_service(repo=minion_repository)
 
         task_status_repository = TaskStatusRepository(database=mongo_db)
         task_status_service = TaskStatusService(repo=task_status_repository)

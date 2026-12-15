@@ -6,7 +6,7 @@ from saltbox_core.minion_collections.repositories.collection import CollectionRe
 from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
 from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_core.tasks.schemas.base.base_task import TaskTargetingMastersBody, TaskTargetingMasterSchema
 from saltbox_core.tasks.services.task.task import TaskService
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
@@ -86,7 +86,7 @@ def minion_service(minion_repo, mocker):
     mocker.patch('saltbox_core.minion_collections.utils.activity_filter.utc_now', return_value=ACTIVE_DT)
     mocker.patch.object(minion_repo, 'aggregate', mocker.AsyncMock(return_value=[]))
 
-    return MinionService(minion_repo)
+    return get_minion_service(minion_repo)
 
 
 @pytest.fixture

@@ -251,8 +251,16 @@ class GrainsIdOnlySchema(BaseModel):
 
 class MinionForGrainsRequestSchema(IDMixin):
     minion_id: str
+    created: TimezoneAwareDatetime | None = None
+    presence_registration: TimezoneAwareDatetime | None = None
     last_activity: TimezoneAwareDatetime | None = None
     grains: GrainsIdOnlySchema = Field(default_factory=GrainsIdOnlySchema)
+
+    def needs_grains(self, at: datetime | None) -> bool:
+        registration = self.presence_registration or self.created
+        if at and registration and utc(at) < utc(registration):
+            return False
+        return self.last_activity is None or self.grains.id is None
 
 
 # REST

@@ -18,7 +18,7 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionMergeExtraDataStrategy,
     MinionModel,
 )
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.exceptions import ObjectNotFoundException
 
@@ -31,7 +31,7 @@ def minion_service(mocked_db, mocker):
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
     mocker.patch.object(extra_data_repo, 'move_minion_entries', mocker.AsyncMock())
 
-    return MinionService(
+    return get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
         )

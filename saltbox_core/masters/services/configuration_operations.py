@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
 from time import time, time_ns
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -27,31 +27,33 @@ from saltbox_core.masters.exceptions import (
     InvalidConfigurationException,
     TimeoutResponseToMasterException,
 )
-from saltbox_core.masters.repositories.configuration import ConfigurationOperationRepository
 from saltbox_core.masters.schemas.configuration import (
+    ConfigurationAttempt,
+    ConfigurationError,
     ConfigurationUpdate,
+    MasterConfigurationModel,
     MasterConfigurationProjection,
     MasterConfigurationView,
     OperationReason,
-    OperationRecord,
-    OperationStatus,
 )
-from saltbox_core.masters.services.configuration import SECTIONS, configuration_view, effective_saved
+from saltbox_core.masters.services.configuration import (
+    ACTIVE,
+    CONFIRMATION_TIMEOUT,
+    compare_snapshots,
+    configuration_view,
+    is_applied,
+)
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
-from saltbox_sdk.exceptions import ObjectNotFoundException, ObjectUpdateException
 from saltbox_sdk.utilities.helpers import utc_now
 
 if TYPE_CHECKING:
     from saltbox_core.masters.schemas.master_schemas import MasterModel
     from saltbox_core.masters.services.master_service import MasterService
 
-ACTIVE = ('sending', 'restarting', 'unknown')
-CONFIRMATION_TIMEOUT = timedelta(minutes=3)
-
 
 def validate_custom(view: MasterConfigurationView, name: str, value: Any, exists: bool) -> None:
-    if view.catalog is None or not public_name(name):
+    if view.catalog is None or name == 'saltbox_bridge' or not public_name(name, allow_legacy=value is None and exists):
         msg = 'Unavailable option'
         raise InvalidConfigurationException(msg)
     if value is None and exists:
@@ -82,7 +84,8 @@ def validate_edits(
             if change.section != 'salt' or (row and row.kind != 'custom') or change.name in changes['custom']:
                 msg = 'Invalid or duplicate option'
                 raise InvalidConfigurationException(msg)
-            validate_custom(view, change.name, change.value, row is not None and 'saved' in row.values)
+            exists = row is not None and ('saved' in row.values or body.action == 'save_apply')
+            validate_custom(view, change.name, change.value, exists)
             changes['custom'][change.name] = change.value
             continue
         if row is None or row.kind == 'custom' or change.name in changes[change.section]:
@@ -99,6 +102,13 @@ def validate_edits(
             msg = 'Invalid parameter range'
             raise InvalidConfigurationException(msg)
         changes[change.section][change.name] = value
+    # A previous save may already have removed the override. Keep the pending
+    # restart, but never ask Bridge to remove the same entry a second time.
+    changes['custom'] = {
+        name: value
+        for name, value in changes['custom'].items()
+        if value is not None or 'saved' in rows['salt', name].values
+    }
 
 
 def build_changes(view: MasterConfigurationView, body: ConfigurationUpdate) -> ConfigurationValues:
@@ -108,7 +118,7 @@ def build_changes(view: MasterConfigurationView, body: ConfigurationUpdate) -> C
     if body.action not in {'save', 'save_apply'} and body.changes:
         msg = 'Unexpected changes'
         raise InvalidConfigurationException(msg)
-    if body.action != 'apply' and not any(changes.values()):
+    if body.action != 'apply' and not body.changes:
         msg = 'Empty change set'
         raise InvalidConfigurationException(msg)
     if body.action == 'apply' and not any(row.pending for row in view.parameters):
@@ -128,7 +138,7 @@ def build_changes(view: MasterConfigurationView, body: ConfigurationUpdate) -> C
 
 
 async def exchange(
-    master_id: str, record: OperationRecord, action: Action, expected: str
+    master_id: str, record: ConfigurationAttempt, action: Action, expected: str
 ) -> BridgeConfigurationCommandResponse:
     from saltbox_core.event_bus.redis.app import get_faststream_broker
     from saltbox_core.event_bus.redis.masters_bus import send_message_and_wait_response_to_master
@@ -139,7 +149,7 @@ async def exchange(
         nonce=uuid4(),
         issued=int(time()),
         expected=expected,
-        changes=record.changes,
+        changes=ConfigurationValues(salt={}, bridge={}) if action == 'apply' else record.changes,
         action=action,
     )
     try:
@@ -154,102 +164,112 @@ async def exchange(
     return receipt
 
 
-def confirmed_values(record: OperationRecord, snapshot: ControllerConfiguration, applied: bool) -> bool:
-    saved = snapshot.saved.model_dump()
-    running = snapshot.running.model_dump()
-    if any(snapshot.saved.custom.get(name) != value for name, value in record.changes.custom.items()):
-        return False
-    if applied and snapshot.saved.custom != snapshot.running.custom:
-        return False
-    for section, changes in record.changes.model_dump(exclude={'custom'}).items():
-        if any(name not in saved[section] or saved[section][name] != value for name, value in changes.items()):
-            return False
-    return not applied or all(
-        key in running[group] and running[group][key] in (value, effective_saved(snapshot, group, key))
-        for group in SECTIONS
-        for key, value in saved[group].items()
-    )
+def confirmed_values(expected: ConfigurationValues, snapshot: ControllerConfiguration, applied: bool) -> bool:
+    return expected == snapshot.saved and (not applied or is_applied(snapshot))
 
 
 class ConfigurationOperations:
     def __init__(self, service: MasterService) -> None:
         self.service = service
-        self.journal = ConfigurationOperationRepository(service.repo.collection.database)
 
     async def submit(
         self, master_id: str, body: ConfigurationUpdate, actor: str, actor_name: str | None = None
     ) -> MasterConfigurationView:
         master = await self.service.get_accepted_by_master_id(master_id)
-        current = await self.service.repo.get(master.id, projection_model=MasterConfigurationProjection)
-        view = configuration_view(current)
         uid = str(body.operation_id)
-        lookup = {'controller_id': master.id, 'operation_id': uid}
-        if await self.journal.exists(lookup):
-            existing = await self.journal.get(lookup)
-            if existing.actor != actor or existing.request_hash != fingerprint(body):
-                msg = 'Operation already exists'
+        digest = fingerprint(body)
+        requested = utc_now()
+
+        async def reserve(tx: MongoTransaction) -> MasterConfigurationModel | None:
+            versions = self.service.configurations
+            existing = await versions.get_attempt(master.id, uid, session=tx.session)
+            if existing:
+                if existing.actor != actor or existing.request_hash != digest:
+                    msg = 'Operation already exists'
+                    raise ConfigurationConflictException(msg)
+                return None
+
+            current = await self.service.repo.get(
+                {'_id': master.id, 'status': MasterStatus.ACCEPTED},
+                projection_model=MasterConfigurationProjection,
+                session=tx.session,
+            )
+            version = await self.service.current_version(current, tx=tx)
+            view = configuration_view(current, version)
+            if (
+                not current.configuration
+                or not version
+                or not view.editable
+                or view.revision != body.revision
+                or view.edit_token != body.edit_token
+            ):
+                msg = 'Stale or incompatible configuration'
                 raise ConfigurationConflictException(msg)
-            return await self.service.get_configuration(master_id)
-        state = current.configuration
-        if not state or not state.snapshot or state.revision != body.revision or view.edit_token != body.edit_token:
-            msg = 'Stale configuration'
-            raise ConfigurationConflictException(msg)
-        if state.error or view.stale or not view.editable:
-            msg = 'Stale or incompatible configuration'
-            raise ConfigurationConflictException(msg)
-        changes = build_changes(view, body)
-        status = OperationStatus(
-            operation_id=uid, actor=actor, action=body.action, requested_at=utc_now(), result='sending'
-        )
-        record = OperationRecord(
-            _id=PyObjectId(),
-            controller_id=master.id,
-            revision=body.revision,
-            actor_name=actor_name,
-            request_hash=fingerprint(body),
-            changes=changes,
-            **status.model_dump(),
-        )
 
-        async def reserve(tx: MongoTransaction) -> None:
-            query = {
-                '_id': master.id,
-                'status': MasterStatus.ACCEPTED,
-                'configuration.revision': body.revision,
-                'configuration.snapshot.source_revision': body.edit_token,
-                'configuration.error': state.error,
-                'configuration_operation.result': {'$nin': list(ACTIVE)},
-            }
-            await self.service.repo.update(query, {'configuration_operation': status.model_dump()}, session=tx.session)
-            record.id = await self.journal.create(record.model_dump(exclude={'id'}), session=tx.session)
+            record = ConfigurationAttempt(
+                operation_id=uid,
+                actor=actor,
+                actor_name=actor_name,
+                action=body.action,
+                request_hash=digest,
+                changes=build_changes(view, body),
+                requested_at=requested,
+                result='sending',
+            )
+            # A failed write is retried in place. A different edit owns a new version.
+            try:
+                target = version.snapshot.saved.with_changes(record.changes)
+            except ValidationError:
+                msg = 'Invalid combined configuration'
+                raise InvalidConfigurationException(msg) from None
+            new = target != version.target.saved
+            if new:
+                version = MasterConfigurationModel(
+                    _id=PyObjectId(),
+                    controller_id=master.id,
+                    revision=version.revision + 1,
+                    snapshot=version.snapshot,
+                    created_at=requested,
+                    status='saving',
+                )
+            version.attempts.append(record)
+            version.status = 'saving' if body.action == 'save' else 'applying'
+            current.configuration.revision = version.revision
+            await self.service.repo.update(
+                {'_id': master.id, 'status': MasterStatus.ACCEPTED},
+                {'configuration': current.configuration.model_dump()},
+                session=tx.session,
+            )
+            await versions.store(version, tx, new=new)
+            return version
 
-        try:
-            await transact(reserve)
-        except (ObjectNotFoundException, ObjectUpdateException):
-            msg = 'Concurrent configuration change'
-            raise ConfigurationConflictException(msg) from None
-        expected = fingerprint(state.snapshot)
-        await self.dispatch(master, record, body.action, expected)
+        reserved = await transact(reserve)
+        if reserved:
+            await self.dispatch(master, reserved, body.action)
         return await self.service.get_configuration(master_id)
 
     async def reconcile(self, master: MasterModel) -> bool:
-        current = await self.service.repo.get(master.id, projection_model=MasterConfigurationProjection)
-        status = current.configuration_operation
-        if not status or status.result not in ACTIVE:
+        version = await self.service.configurations.latest(master.id)
+        if not version or not version.latest or version.latest.result not in ACTIVE:
             return False
-        record = await self.journal.get({'controller_id': master.id, 'operation_id': status.operation_id})
-        await self.dispatch(master, record, 'status', '')
-        return True
+        await self.dispatch(master, version, 'status')
+        # After expiry the next refresh must read the live configuration, even if the
+        # first trigger is a late startup notification rather than an operator request.
+        return utc_now() - version.latest.requested_at < CONFIRMATION_TIMEOUT
 
     @staticmethod
     async def send(
-        master: MasterModel, record: OperationRecord, action: Action, expected: str
+        master: MasterModel, record: ConfigurationAttempt, action: Action, expected: str
     ) -> tuple[BridgeConfigurationCommandResponse | None, OperationReason | None]:
         reason: OperationReason
+        remaining = (record.requested_at + CONFIRMATION_TIMEOUT - utc_now()).total_seconds()
+        if remaining <= 0:
+            return None, 'timeout'
         try:
-            reply = await exchange(master.master_id, record, action, expected)
+            async with asyncio.timeout(remaining):
+                reply = await exchange(master.master_id, record, action, expected)
             return reply, record.reason if reply.result == 'unknown' else None
-        except TimeoutResponseToMasterException:
+        except (TimeoutError, TimeoutResponseToMasterException):
             reason = 'timeout'
         except (RedisError, OSError):
             reason = 'transport'
@@ -263,64 +283,30 @@ class ConfigurationOperations:
         logger.warning('Controller %s configuration operation %s: %s', master.master_id, record.operation_id, reason)
         return None, reason
 
-    async def dispatch(self, master: MasterModel, record: OperationRecord, action: Action, expected: str) -> None:
+    async def dispatch(self, master: MasterModel, version: MasterConfigurationModel, action: Action) -> None:
+        record = version.attempts[-1]
         requested = time_ns() // 1000
+        expected = '' if action == 'status' else fingerprint(version.snapshot)
+        if action == 'save_apply' and version.saved_at:
+            action = 'apply'
+
         reply, reason = await self.send(master, record, action, expected)
         snapshot = reply.snapshot if reply else None
-        result = await self.verify_result(record, reply)
-        if snapshot:
-            # The first receipt of a restart confirms the saved values only.
-            outcome = 'saved' if result == 'restarting' else result
-            if outcome in {'saved', 'applied'}:
-                await self.service.record_configuration(
-                    master, requested, snapshot, None, actor=record.actor_name or record.actor, result=outcome
-                )
-            else:
-                await self.service.record_configuration(master, requested, snapshot, None)
-        elif result == 'unconfirmed':
-            # Require a fresh read before accepting another write. Never replay a command.
-            await self.service.record_configuration(master, requested, None, 'unavailable')
-
-        async def finish(tx: MongoTransaction) -> None:
-            query = {
-                '_id': master.id,
-                'status': MasterStatus.ACCEPTED,
-                'configuration_operation.operation_id': record.operation_id,
-                'configuration_operation.result': {'$in': list(ACTIVE)},
-            }
-            status = OperationStatus.model_validate(record, from_attributes=True)
-            status.result = result
-            status.reason = reason
-            await self.service.repo.update(query, {'configuration_operation': status.model_dump()}, session=tx.session)
-            await self.journal.update(record.id, {'result': result, 'reason': reason}, session=tx.session)
-
-        try:
-            await transact(finish)
-        except ObjectNotFoundException:
-            # Another status poll already recorded the terminal result.
-            return
-
-    async def verify_result(self, record: OperationRecord, reply: BridgeConfigurationCommandResponse | None) -> str:
-        if not reply or reply.result in {'unknown', 'restarting'}:
-            if utc_now() - record.requested_at >= CONFIRMATION_TIMEOUT:
-                return 'unconfirmed'
-            return reply.result if reply else 'unknown'
-        result = reply.result
-        snapshot = reply.snapshot
-        if result in {'saved', 'applied'}:
-            if not snapshot or not confirmed_values(record, snapshot, result == 'applied'):
-                result = 'failed'
-        if result == 'applied' and record.action in {'apply', 'save_apply'} and snapshot:
-            original = await self.service.configuration_revision(record.controller_id, record.revision)
-            expected_values = original.saved.model_dump(exclude={'custom'})
-            custom = original.saved.custom.copy()
-            for name, value in record.changes.custom.items():
-                if value is None:
-                    custom.pop(name, None)
-                else:
-                    custom[name] = value
-            for group, items in record.changes.model_dump(exclude={'custom'}).items():
-                expected_values[group].update(items)
-            if snapshot.saved.custom != custom or snapshot.saved.model_dump(exclude={'custom'}) != expected_values:
-                result = 'failed'
-        return result
+        result: str = reply.result if reply else 'unknown'
+        if utc_now() - record.requested_at >= CONFIRMATION_TIMEOUT:
+            result = 'unconfirmed'
+        elif result in {'saved', 'applied'} and (
+            not snapshot or not confirmed_values(version.target.saved, snapshot, result == 'applied')
+        ):
+            result = 'failed'
+        # A concurrent edit cannot replace the version while we are waiting for its receipt.
+        if result == 'unknown' or (result == 'restarting' and snapshot and compare_snapshots(version.target, snapshot)):
+            snapshot = None
+        error: ConfigurationError | None = None
+        if result == 'unconfirmed' or (not snapshot and result in {'failed', 'conflict', 'invalid', 'blocked'}):
+            snapshot = None
+            error = 'unavailable'
+        updated = record.model_copy(
+            update={'result': result, 'reason': reason, 'finished_at': None if result in ACTIVE else utc_now()}
+        )
+        await self.service.record_configuration(master, requested, snapshot, error, attempt=updated)

@@ -10,7 +10,7 @@ from saltbox_core.minion_collections.repositories.extra_data_category import Ext
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
 from saltbox_core.minion_collections.routers.filters import filter_schema
 from saltbox_core.minion_collections.schemas.minion import MinionExportSchema, MinionShortSchema
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.helpers import utc_now
 
@@ -109,7 +109,7 @@ async def test_process_presence_uses_backend_time(minion_repo):
     minion_repo.collection.collection.insert_one({'minion_id': 'm1', 'master': 'master1', 'last_activity': None})
     started = utc_now().replace(microsecond=0)
 
-    await MinionService(minion_repo).process_presence(master_id='master1', minions=['m1'])
+    await get_minion_service(minion_repo).process_presence(master_id='master1', minions=['m1'])
 
     minion = minion_repo.collection.collection.find_one({'minion_id': 'm1'})
     assert minion['last_activity'] >= started.replace(tzinfo=None)

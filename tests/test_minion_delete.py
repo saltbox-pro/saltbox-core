@@ -14,7 +14,7 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionCreateSchema,
     MinionTgtOnlySchema,
 )
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import UserShort
 
@@ -30,11 +30,10 @@ def tiq_tasks(mocker):
 
 @pytest.fixture
 def minion_service(mocked_db, tiq_tasks):
-    mocked_db['minions'].database = mocked_db
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
 
-    return MinionService(
+    return get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
         )

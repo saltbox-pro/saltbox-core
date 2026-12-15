@@ -14,7 +14,7 @@ from saltbox_core.jobs.services.job_return_service import JobReturnService
 from saltbox_core.jobs.services.job_services import JobService
 from saltbox_core.minion_collections.services.minion import MinionService
 from saltbox_core.salt.exceptions import StopProcessing
-from saltbox_core.salt.handlers.base_handler import MessageDataType
+from saltbox_core.salt.handlers.base_handler import MessageDataType, event_time
 from saltbox_core.salt.handlers.base_job_handler import BaseJobMessageHandler
 from saltbox_core.tasks.tiq_tasks import process_task_job_return
 from saltbox_core.utilities.jid import JID
@@ -92,9 +92,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
         else:
             enriched_data['status'] = JobReturnStatus.failed
 
-        raw_stamp = enriched_data.pop('_stamp')
-        iso_stamp = datetime.fromisoformat(str(raw_stamp))
-        enriched_data['stamp'] = make_aware(iso_stamp) if raw_stamp else None
+        enriched_data['stamp'] = make_aware(event_time(enriched_data.pop('_stamp', None)))
 
         return enriched_data
 
@@ -129,14 +127,22 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
 
         await self._refresh_broken_pillar(master_id=master_id, mid=mid, return_data=return_data)
 
+        if data['stamp'] is not None:
+            try:
+                await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
+            except Exception:
+                # Do not replay an already processed job when only monitoring failed.
+                logger.exception('Could not record presence for job %s on controller %s', jid, master_id)
+            # A redelivery can differ from the first return archived for this JID.
+            if (
+                job_return.fun == 'grains.items'
+                and data['status'] == JobReturnStatus.success
+                and isinstance(return_data, dict)
+                and return_data
+            ):
+                await self.minion_service.process_grains(master_id, mid, return_data, stamp=data['stamp'])
+
         await self._process_return(job_return=job_return, is_new_return=is_new_return)
-
-        try:
-            await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
-        except Exception:
-            # Do not replay an already processed job when only monitoring failed.
-            logger.exception('Could not record presence for job %s on controller %s', jid, master_id)
-
         raise StopProcessing()
 
     async def _refresh_broken_pillar(self, master_id: str, mid: str, return_data: Any) -> None:
@@ -185,21 +191,22 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
         if is_new_return and job_return.source and job_return.source.type == 'migration':
             await self._send_to_migration(job_return)
 
-        if job_return.fun == 'grains.items':
-            await self._process_grains(job_return=job_return)
-        elif job_return.fun == 'inventory.get':
+        if job_return.fun == 'inventory.get':
             logger.debug('Got inventory.get return for %s', job_return.minion_id)
             await self._notify_on_inventory_fun(job_return=job_return)
         elif self._inventory_state_predicate(job_return=job_return):
             logger.debug('Got inventory state return for %s', job_return.minion_id)
             await self._notify_on_inventory_state(job_return=job_return)
 
-    async def _save_job_return_data(self, master_id: str, jid: str, mid: str, return_data: Any) -> None:
+    async def _save_job_return_data(
+        self, master_id: str, jid: str, mid: str, return_data: Any, *, first_only: bool
+    ) -> None:
         hash_name = f'master:{master_id}:job:{jid}:return-data'
         async with self.redis_client.pipeline() as pipe:
-            pipe = pipe.hset(name=hash_name, key=mid, value=json.dumps(return_data))
+            save = pipe.hsetnx if first_only else pipe.hset
+            save(name=hash_name, key=mid, value=json.dumps(return_data))
             if SETTINGS.jobs_return_data_expire_ttl is not None:
-                pipe = pipe.expire(name=hash_name, time=SETTINGS.jobs_return_data_expire_ttl)
+                pipe.expire(name=hash_name, time=SETTINGS.jobs_return_data_expire_ttl)
             await pipe.execute()
 
     async def _update_job_return_object(
@@ -237,15 +244,11 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
     async def _update_job_return(
         self, master_id: str, jid: str, mid: str, job: JobForJobReturnSaltHandlerSchema, data: dict, return_data: Any
     ) -> tuple[bool, JobReturnModel]:
-        save_job_return_data_coro = self._save_job_return_data(
-            master_id=master_id, jid=jid, mid=mid, return_data=return_data
-        )
-        save_job_return_object = self._update_job_return_object(
+        # MongoDB retains the first completed return. Keep its grains payload paired with it.
+        await self._save_job_return_data(master_id, jid, mid, return_data, first_only=data.get('fun') == 'grains.items')
+        is_new_return, job_return_id = await self._update_job_return_object(
             master_id=master_id, jid=jid, mid=mid, job=job, data=data
         )
-
-        await save_job_return_data_coro
-        is_new_return, job_return_id = await save_job_return_object
 
         if job_return_id is None:
             job_return = await self.job_return_service.get(
@@ -318,17 +321,6 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
             return
 
         await self._send_inventory_data(job_return=job_return, path=['return', mod_name, 'changes', 'ret'])
-
-    async def _process_grains(self, job_return: JobReturnModel) -> None:
-        if not job_return.data:
-            return
-
-        await self.minion_service.process_grains(
-            master_id=job_return.salt_master,
-            minion_id=job_return.minion_id,
-            grains=job_return.data,
-            record_activity=False,
-        )
 
     def _extract_job_status(self, data: MessageDataType) -> str:
         if data.get(self._STATUS_SUCCESS, False):

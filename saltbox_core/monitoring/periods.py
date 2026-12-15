@@ -50,7 +50,7 @@ class History(Window):
     periods: list[Period]
 
 
-class StoredPeriod(IDMixin):
+class AvailabilityPeriodModel(IDMixin):
     kind: Kind
     subject_id: PyObjectId
     master_id: str
@@ -87,7 +87,7 @@ def timeline(
     return History(start=window.start, end=window.end, periods=result)
 
 
-class PeriodRepository(BaseMongoRepository[StoredPeriod]):
+class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
     class Meta:
         collection_name = 'availability_periods'
         collection_index_to_keys: ClassVar[dict[str, _IndexKeyHint]] = {
@@ -169,12 +169,22 @@ class PeriodRepository(BaseMongoRepository[StoredPeriod]):
         window: Window,
         cutoff: datetime | None = None,
         offline_from: datetime | None = None,
+        *,
+        session: AsyncClientSession,
     ) -> History:
-        query = {
-            'kind': kind,
-            'subject_id': oid,
-            'started_at': {'$lt': window.end},
-            '$or': [{'ended_at': None}, {'ended_at': {'$gt': window.start}}],
-        }
-        rows = await self.collection.find(query).sort('started_at', 1).to_list()
+        # Periods never overlap. At most one earlier period can cover the left boundary.
+        subject = {'kind': kind, 'subject_id': oid}
+        prior = await self.collection.find_one(
+            {**subject, 'started_at': {'$lt': window.start}},
+            {'_id': 0, 'started_at': 1},
+            sort=[('started_at', -1)],
+            session=session,
+        )
+        lower = prior['started_at'] if prior else window.start
+        rows = await self.collection.find(
+            {**subject, 'started_at': {'$gte': lower, '$lt': window.end}},
+            {'_id': 0, 'started_at': 1, 'ended_at': 1, 'status': 1},
+            sort=[('started_at', 1)],
+            session=session,
+        ).to_list()
         return timeline(window, rows, cutoff, offline_from)

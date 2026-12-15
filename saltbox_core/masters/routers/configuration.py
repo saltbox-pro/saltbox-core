@@ -9,10 +9,7 @@ from saltbox_core.masters.schemas.configuration import (
     MasterConfigurationView,
 )
 from saltbox_core.masters.schemas.master_schemas import MastersActions
-from saltbox_core.masters.services.configuration_operations import (
-    ACTIVE,
-    ConfigurationOperations,
-)
+from saltbox_core.masters.services.configuration_operations import ConfigurationOperations
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
@@ -29,7 +26,7 @@ def is_admin(request: Request) -> bool:
 
 
 def with_access(view: MasterConfigurationView, request: Request) -> MasterConfigurationView:
-    view.editable = view.editable and is_admin(request) and not (view.operation and view.operation.result in ACTIVE)
+    view.editable = view.editable and is_admin(request)
     return view
 
 

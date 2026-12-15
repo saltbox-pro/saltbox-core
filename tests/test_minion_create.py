@@ -6,7 +6,7 @@ from saltbox_core.minion_collections.repositories.extra_data_category import Ext
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
 from saltbox_core.minion_collections.routers.minion import minion_create
 from saltbox_core.minion_collections.schemas.minion import MinionCreateRequestSchema, MinionModel
-from saltbox_core.minion_collections.services.minion import MinionService
+from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.exceptions import ObjectNotFoundException
 
 pytestmark = pytest.mark.asyncio
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.asyncio
 def minion_service(mocked_db, mocker):
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
-    service = MinionService(
+    service = get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
         )
