@@ -1,6 +1,6 @@
 import re
 from collections.abc import AsyncIterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Any, ClassVar, overload
 
 import pymongo
@@ -24,6 +24,7 @@ from saltbox_core.minion_collections.utils.activity_filter import (
 )
 from saltbox_core.minion_collections.utils.collection_filter import COLLECTION_FILTER_FIELD, parse_collection_filter
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind, build_unique_values_stages
+from saltbox_core.monitoring.periods import RECONNECT, utc
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
 from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
 from saltbox_sdk.db.mongo.aggregations import (
@@ -120,12 +121,15 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         self, field_name: str, field_match: re.Match, field_value: Any, full_raw_query: dict
     ) -> dict[str, Any]:
         active_dt = get_minion_active_dt()
-
+        now = utc_now()
         active = {
             '$or': [
                 {
                     'presence_status': 'online',
-                    '$or': [{'presence_expires': None}, {'presence_expires': {'$gt': utc_now()}}],
+                    '$and': [
+                        {'$or': [{'presence_expires': None}, {'presence_expires': {'$gt': now}}]},
+                        {'$or': [{'presence_lost': None}, {'presence_lost': {'$gt': now - RECONNECT}}]},
+                    ],
                 },
                 {'presence_status': None, 'last_activity': {'$gte': active_dt}},
             ]
@@ -279,11 +283,16 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         data: list[MinionCreateSchema],
         *,
         ordered: bool = True,
+        registration: datetime | None = None,
         session: MongoAsyncClientSession | None = None,
     ) -> list[PyObjectId]:
         documents = []
         for item in data:
-            documents.append(await self.prepare_creation_data(item, session=session))
+            document = await self.prepare_creation_data(item, session=session)
+            if registration is not None:
+                # The event that actually created this ObjectId may be retried after insertion.
+                document['presence_registration'] = min(utc(registration), utc(document['created']))
+            documents.append(document)
 
         result = await self.collection.insert_many(documents=documents, ordered=ordered, session=session)
         return result.inserted_ids

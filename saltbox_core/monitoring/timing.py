@@ -10,8 +10,13 @@ LEASE = timedelta(seconds=PING_TIMEOUT + 3)
 
 
 def missed_at(row: dict[str, Any], now: datetime) -> datetime | None:
+    due = min((utc(row[k]) for k in ('ping_retry', 'ping_due') if row.get(k)), default=None)
     start = row.get('ping_started')
-    if start:
-        return utc(start) if utc(start) + LEASE <= now else None
-    due = row.get('ping_retry') or row.get('ping_due')
-    return utc(due) if due and utc(due) + DISPATCH < now else None
+    if not start:
+        return utc(due) if due and utc(due) + DISPATCH < now else None
+    # A late worker claiming the job cannot move an already missed deadline.
+    if due and utc(due) + DISPATCH < utc(start):
+        return utc(due)
+    if utc(start) + LEASE <= now:
+        return min(utc(start), utc(due)) if due else utc(start)
+    return None

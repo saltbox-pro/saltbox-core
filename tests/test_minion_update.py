@@ -88,3 +88,17 @@ async def test_process_grains_sets_last_activity(minion_service, mocked_db):
 
     assert _minion(mocked_db, existing_id)['last_activity'] is not None
     assert mocked_db['minions'].collection.find_one({'minion_id': 'new'})['last_activity'] is not None
+
+
+@pytest.mark.parametrize(('gateway', 'address'), [(False, None), (True, None), ('192.0.2.1', '192.0.2.1')])
+async def test_job_grains_accept_gateway_flags_without_changing_raw_return(minion_service, mocked_db, gateway, address):
+    oid = await _create_minion(mocked_db, 'existing')
+    grains = {'id': 'existing', 'ip4_gw': gateway, 'ip_gw': bool(gateway)}
+
+    await minion_service.process_grains('master1', 'existing', grains, record_activity=False)
+
+    row = _minion(mocked_db, oid)
+    assert row['grains']['ip4_gw'] == address
+    assert row['grains']['ip_gw'] is bool(gateway)
+    assert row['last_activity'] is None
+    assert grains['ip4_gw'] == gateway

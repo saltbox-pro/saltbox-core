@@ -2,6 +2,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from saltbox_core.config import SETTINGS
+from saltbox_core.monitoring.periods import RECONNECT
 from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.helpers import utc_now
 
@@ -19,6 +20,7 @@ def get_never_active_condition() -> dict[str, Any]:
 
 
 def get_not_active_condition() -> dict[str, Any]:
+    now = utc_now().replace(microsecond=0)
     legacy = {'$or': [get_never_active_condition(), {'$lt': ['$last_activity', get_minion_active_dt()]}]}
     return {
         '$cond': [
@@ -30,7 +32,13 @@ def get_not_active_condition() -> dict[str, Any]:
                     {
                         '$and': [
                             {'$ne': [{'$ifNull': ['$presence_expires', None]}, None]},
-                            {'$lte': ['$presence_expires', utc_now().replace(microsecond=0)]},
+                            {'$lte': ['$presence_expires', now]},
+                        ]
+                    },
+                    {
+                        '$and': [
+                            {'$ne': [{'$ifNull': ['$presence_lost', None]}, None]},
+                            {'$lte': ['$presence_lost', now - RECONNECT]},
                         ]
                     },
                 ]

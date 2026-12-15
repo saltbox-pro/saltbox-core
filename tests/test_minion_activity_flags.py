@@ -170,9 +170,11 @@ async def test_expired_signal_is_not_active_before_sweep(minion_repo):
         [
             {'minion_id': 'expired', 'presence_status': 'online', 'presence_expires': now - timedelta(seconds=5)},
             {'minion_id': 'tcp', 'presence_status': 'online', 'presence_expires': None},
+            {'minion_id': 'dropped', 'presence_status': 'online', 'presence_lost': now - timedelta(seconds=17)},
+            {'minion_id': 'wait', 'presence_status': 'online', 'presence_lost': now - timedelta(seconds=3)},
             {'minion_id': 'zmq', 'presence_status': 'online', 'presence_expires': now + timedelta(seconds=120)},
             {'minion_id': 'lost', 'presence_status': 'offline', 'last_activity': now},
         ]
     )
-    assert await find_minion_ids(minion_repo, {'is_not_active': False}) == ['tcp', 'zmq']
-    assert await find_minion_ids(minion_repo, {'is_not_active': True}) == ['expired', 'lost']
+    assert await find_minion_ids(minion_repo, {'is_not_active': False}) == ['tcp', 'wait', 'zmq']
+    assert await find_minion_ids(minion_repo, {'is_not_active': True}) == ['dropped', 'expired', 'lost']

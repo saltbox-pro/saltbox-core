@@ -37,6 +37,12 @@ GROUP_LOOKUP_PROJECT = [
                                                 {'$lte': ['$presence_expires', ACTIVE_DT]},
                                             ]
                                         },
+                                        {
+                                            '$and': [
+                                                {'$ne': [{'$ifNull': ['$presence_lost', None]}, None]},
+                                                {'$lte': ['$presence_lost', ACTIVE_DT - timedelta(seconds=15)]},
+                                            ]
+                                        },
                                     ]
                                 },
                             ]

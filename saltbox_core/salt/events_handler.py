@@ -99,10 +99,16 @@ class SaltEventsHandler:
         retries += 1
 
         if retries >= SETTINGS.salt_buffer_manager_event_process_retries:
-            logger.error(
-                f'Event "{tag}" from master "{master_id}" has max retries ({retries}) exceeded and will be skipped: \n'
-                f'{data}'
-            )
+            logger.error('Dropped event %s from %s after %s attempts', tag, master_id, retries)
+            if tag in {'salt/presence/present', 'salt/presence/change'}:
+                # Retry only the gap marker, never the already exhausted Salt event.
+                from saltbox_core.monitoring.tiq_tasks import mark_presence_gap
+
+                full = tag == 'salt/presence/present'
+                marker = {'_stamp': data.get('_stamp')}
+                if not full:
+                    marker.update(new=data.get('new'), lost=data.get('lost'))
+                await mark_presence_gap.kiq(master_id, marker, full)
         else:
             await self.redis.rpush(
                 self.BUFFER_LIST_PATTERN.format(master_id=master_id),

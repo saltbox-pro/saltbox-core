@@ -1,8 +1,12 @@
+from typing import Any
+
 from taskiq import TaskiqDepends
 
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
+from saltbox_core.monitoring.presence import lost_observation
 from saltbox_core.tkq import broker, queue_default
+from saltbox_sdk.db.mongo.config import get_mongo_db
 from saltbox_sdk.utilities.taskiq import TaskAlreadyRunningException
 
 
@@ -30,3 +34,16 @@ async def dispatch_controller_checks(service: MasterService = TaskiqDepends(get_
 )
 async def expire_client_observations(service: MinionService = TaskiqDepends(get_minion_service)) -> None:
     await service.expire_observations()
+
+
+@broker.task(
+    queue_name=queue_default.name,
+    retry_on_error=True,
+    max_retries=10,
+    retry_delay=3,
+    use_jitter=True,
+    use_delay_exponent=True,
+    max_delay_exponent=30,
+)
+async def mark_presence_gap(master_id: str, marker: dict[str, Any], full: bool) -> None:
+    await lost_observation(get_mongo_db(), master_id, marker, full=full)

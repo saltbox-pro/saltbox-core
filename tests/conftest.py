@@ -92,9 +92,7 @@ class AsyncMockCollection:
                 foreign = self.collection.database[lookup['from']]
                 for document in documents:
                     query = {lookup['foreignField']: document[lookup['localField']]}
-                    document[lookup['as']] = list(foreign.aggregate([
-                        {'$match': query}, *lookup.get('pipeline', [])
-                    ]))
+                    document[lookup['as']] = list(foreign.aggregate([{'$match': query}, *lookup.get('pipeline', [])]))
             elif '$unset' in stage:
                 for document in documents:
                     for field in stage['$unset']:
@@ -187,8 +185,11 @@ class AsyncMockCollection:
         result = self.collection.delete_one(filter)
         return self.mocker.MagicMock(deleted_count=result.deleted_count)
 
-    async def bulk_write(self, requests, session=None):
-        """Эмуляция метода bulk_write (only UpdateOne with $set is supported)"""
+    async def bulk_write(self, requests, session=None, ordered=True):
+        from pymongo import UpdateOne
+
+        if not all(isinstance(request, UpdateOne) for request in requests):
+            return self.collection.bulk_write(requests, ordered=ordered)
         for request in requests:
             await self.update_one(request._filter, request._doc, session=session)
         return self.mocker.MagicMock(modified_count=len(requests))

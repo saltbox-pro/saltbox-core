@@ -30,7 +30,7 @@ from saltbox_core.minion_collections.utils.activity_filter import get_never_acti
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
 from saltbox_core.monitoring.periods import History, PeriodRepository, Window
 from saltbox_core.monitoring.presence import expire, observe
-from saltbox_core.monitoring.presence_repository import PresenceRepository
+from saltbox_core.monitoring.presence_repository import PresenceRepository, SignalRepository
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
@@ -76,8 +76,8 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
     async def activity_history(self, mid: PyObjectId, collection: CollectionModel, window: Window) -> History:
         await self.get_in_collection(mid, collection, projection_model=EmptyModel)
         db = self.repo.collection.database
-        deadline = await PresenceRepository(db).deadline(mid)
-        return await PeriodRepository(db).history('minion', mid, window, deadline)
+        deadline, offline_from = await PresenceRepository(db).deadlines(mid)
+        return await PeriodRepository(db).history('minion', mid, window, deadline, offline_from)
 
     async def expire_observations(self) -> None:
         await expire(self.repo.collection.database)
@@ -91,6 +91,9 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             deleted_count = await self.repo.delete_many(query, session=session)
             await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
             await self.repo.delete_task_and_policy_links(minion_ids, session=session)
+            signals = SignalRepository(self.repo.collection.database)
+            await signals.detach(list(minion_ids), session)
+            await signals.remember_removal([(row.master, row.minion_id) for row in minions], session)
             await PeriodRepository(self.repo.collection.database).delete_many(
                 {'kind': 'minion', 'subject_id': {'$in': minion_ids}}, session=session
             )
@@ -276,7 +279,9 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             data={'last_activity': utc_now()},
         )
 
-    async def create_missing(self, master_id: str, minion_ids: list[str]) -> tuple[list[str], list[str]]:
+    async def create_missing(
+        self, master_id: str, minion_ids: list[str], *, stamp: datetime | None = None
+    ) -> tuple[list[str], list[str]]:
         minions = await self.get_list(
             {'master': master_id, 'minion_id': {'$in': minion_ids}}, projection_model=MinionForGrainsRequestSchema
         )
@@ -288,31 +293,34 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             if minion.last_activity is None or minion.grains.id is None:
                 existing_ids_needing_grains.append(minion.minion_id)
 
-        created_ids = []
-        minions_to_create = []
-        for minion_id in minion_ids:
-            if minion_id not in existing_ids:
-                existing_ids.add(minion_id)
-                created_ids.append(minion_id)
-                minions_to_create.append(
-                    MinionCreateSchema(minion_id=minion_id, master=master_id, grains=GrainsSchema())
-                )
+        created_ids = [name for name in dict.fromkeys(minion_ids) if name not in existing_ids]
+        if created_ids and stamp:
+            # A delayed message must not recreate a removed minion and seed it with old activity.
+            signals = SignalRepository(self.repo.collection.database)
+            created_ids = await signals.eligible(master_id, created_ids, stamp)
+        if not created_ids:
+            return [], existing_ids_needing_grains
 
-        if not minions_to_create:
-            return created_ids, existing_ids_needing_grains
-
+        minions_to_create = [
+            MinionCreateSchema(minion_id=name, master=master_id, grains=GrainsSchema()) for name in created_ids
+        ]
         try:
-            await self.repo.create_many(minions_to_create, ordered=False)
+            await self.repo.create_many(minions_to_create, ordered=False, registration=stamp)
         except BulkWriteError as e:
             for error in e.details['writeErrors']:
                 if error['code'] != DUPLICATE_KEY_ERROR_CODE:
                     raise
+            skipped = {error['index'] for error in e.details['writeErrors']}
+            created_ids = [name for i, name in enumerate(created_ids) if i not in skipped]
 
         return created_ids, existing_ids_needing_grains
 
     async def process_grains(
         self, master_id: str, minion_id: str, grains: dict[str, Any], *, record_activity: bool = True
     ) -> None:
+        # Salt reports a flag when no gateway address is available. Keep the raw job return intact.
+        if isinstance(grains.get('ip4_gw'), bool):
+            grains = {**grains, 'ip4_gw': None}
         try:
             await self.update(
                 query={'master': master_id, 'minion_id': minion_id},

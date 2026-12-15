@@ -2,6 +2,7 @@ import abc
 import asyncio
 import json
 import re
+from datetime import datetime
 from typing import Any
 
 from redis import asyncio as aioredis
@@ -72,7 +73,9 @@ class BaseMessageHandler(abc.ABC):
             return
 
         created_ids, existing_ids_needing_grains = await self.minion_service.create_missing(
-            master_id=master_id, minion_ids=minion_ids
+            master_id=master_id,
+            minion_ids=minion_ids,
+            stamp=datetime.fromisoformat(data['_stamp']) if data.get('_stamp') else None,
         )
 
         if not self.is_should_request_grains(data):

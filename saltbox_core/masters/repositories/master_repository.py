@@ -56,7 +56,7 @@ def due_query(now: datetime) -> dict[str, Any]:
                 '$or': [
                     {'ping_retry': {'$lte': now}},
                     {'ping_retry': None, 'ping_due': None},
-                    {'ping_retry': None, 'ping_due': {'$lte': now}},
+                    {'ping_due': {'$lte': now}},
                     {'ping_started': {'$lte': now - LEASE}},
                 ]
             },

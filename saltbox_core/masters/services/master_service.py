@@ -170,13 +170,13 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
                 if state.snapshot is not None:
                     old = state.snapshot.running.salt
                     new = snapshot.running.salt
-                    restarted = result == 'applied' and old.get('transport') == 'tcp'
+                    restarted = result == 'applied'
                     if restarted or any(
                         old.get(k) != new.get(k) for k in ('transport', 'presence_events', 'minion_data_cache')
                     ):
-                        await pause_observations(
-                            self.repo.collection.database, master.master_id, checked_at, tx.session
-                        )
+                        operation = current.configuration_operation
+                        boundary = operation.requested_at if restarted and operation else checked_at
+                        await pause_observations(self.repo.collection.database, master.master_id, boundary, tx.session)
                 state.confirmed_at = checked_at
                 state.snapshot = snapshot
                 if changed:
