@@ -432,6 +432,7 @@ def test_custom_configuration_lifecycle():
         ('new_field', None),
         ('x', 'NaN'),
         ('worker_pools', '{}'),
+        ('saltbox_bridge', '{}'),
     ]:
         with pytest.raises(MasterServiceException) as error:
             build_changes(view, request(name, value))
@@ -527,8 +528,14 @@ async def test_silent_controller_stops_polling_without_resending(controller, moc
     operations = control.ConfigurationOperations(service)
     view = await operations.submit(master.master_id, request, 'alice')
     assert view.operation.result in control.ACTIVE
-    mocker.patch.object(control, 'utc_now', return_value=view.operation.requested_at + control.CONFIRMATION_TIMEOUT)
+    assert not view.editable
     assert await operations.reconcile(master)
+    deadline = view.operation.requested_at + control.CONFIRMATION_TIMEOUT
+    mocker.patch.object(control, 'utc_now', return_value=deadline)
+    mocker.patch('saltbox_core.masters.services.configuration.utc_now', return_value=deadline)
+    expired = await service.get_configuration(master.master_id)
+    assert expired.operation.result == 'unconfirmed' and not expired.editable
+    assert not await operations.reconcile(master)
     assert not await operations.reconcile(master)
     assert [call.args[2] for call in exchange.await_args_list] == ['save_apply', 'status']
     view = await service.get_configuration(master.master_id)
@@ -580,6 +587,51 @@ async def test_failure_diagnostics(controller, mocker, reason):
     view = await control.ConfigurationOperations(service).submit(master.master_id, request, 'alice')
     assert view.operation.reason == reason
     assert view.operation.result == 'unknown'
+
+
+def test_maintenance_interval_preserves_zero_but_rejects_new_zero():
+    from saltbox_core.masters.services.configuration import parameters
+
+    current = snapshot()
+    current.saved.salt['maintenance_interval'] = 0
+    row = next(item for item in parameters(current) if item.name == 'maintenance_interval')
+    assert row.values['saved'] == 0 and row.minimum == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['applied', 'saved', 'failed', 'invalid', 'conflict'])
+async def test_missing_confirmation_snapshot_blocks_writes(controller, mocker, outcome):
+    from uuid import uuid4
+
+    from saltbox_bridge_messages import BridgeConfigurationCommandResponse
+    from saltbox_core.masters.schemas.configuration import ConfigurationUpdate
+    from saltbox_core.masters.services import configuration_operations as control
+
+    service, master = controller
+    await service.record_configuration(master, 1, snapshot(), None)
+    request = ConfigurationUpdate.model_validate(
+        {
+            'operation_id': uuid4(),
+            'revision': 1,
+            'action': 'save_apply',
+            'changes': [{'section': 'salt', 'name': 'loop_interval', 'value': 120}],
+        }
+    )
+    mocker.patch.object(
+        control,
+        'exchange',
+        return_value=BridgeConfigurationCommandResponse(
+            master=master.master_id,
+            operation_id=request.operation_id,
+            nonce=uuid4(),
+            result=outcome,
+        ),
+    )
+    view = await control.ConfigurationOperations(service).submit(master.master_id, request, 'alice')
+    assert view.operation.result == (outcome if outcome in {'invalid', 'conflict'} else 'failed')
+    assert not view.editable and view.stale and view.revision == 1
+    await service.record_configuration(master, 2**60, snapshot(), None)
+    assert (await service.get_configuration(master.master_id)).editable
 
 
 @pytest.mark.asyncio

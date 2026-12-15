@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+import asyncio
 from time import time, time_ns
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
@@ -36,7 +36,13 @@ from saltbox_core.masters.schemas.configuration import (
     OperationRecord,
     OperationStatus,
 )
-from saltbox_core.masters.services.configuration import SECTIONS, configuration_view, effective_saved
+from saltbox_core.masters.services.configuration import (
+    ACTIVE,
+    CONFIRMATION_TIMEOUT,
+    SECTIONS,
+    configuration_view,
+    effective_saved,
+)
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.exceptions import ObjectNotFoundException, ObjectUpdateException
@@ -46,12 +52,9 @@ if TYPE_CHECKING:
     from saltbox_core.masters.schemas.master_schemas import MasterModel
     from saltbox_core.masters.services.master_service import MasterService
 
-ACTIVE = ('sending', 'restarting', 'unknown')
-CONFIRMATION_TIMEOUT = timedelta(minutes=3)
-
 
 def validate_custom(view: MasterConfigurationView, name: str, value: Any, exists: bool) -> None:
-    if view.catalog is None or not public_name(name):
+    if view.catalog is None or name == 'saltbox_bridge' or not public_name(name):
         msg = 'Unavailable option'
         raise InvalidConfigurationException(msg)
     if value is None and exists:
@@ -239,17 +242,23 @@ class ConfigurationOperations:
             return False
         record = await self.journal.get({'controller_id': master.id, 'operation_id': status.operation_id})
         await self.dispatch(master, record, 'status', '')
-        return True
+        # After expiry the next refresh must read the live configuration, even if the
+        # first trigger is a late startup notification rather than an operator request.
+        return utc_now() - record.requested_at < CONFIRMATION_TIMEOUT
 
     @staticmethod
     async def send(
         master: MasterModel, record: OperationRecord, action: Action, expected: str
     ) -> tuple[BridgeConfigurationCommandResponse | None, OperationReason | None]:
         reason: OperationReason
+        remaining = (record.requested_at + CONFIRMATION_TIMEOUT - utc_now()).total_seconds()
+        if remaining <= 0:
+            return None, 'timeout'
         try:
-            reply = await exchange(master.master_id, record, action, expected)
+            async with asyncio.timeout(remaining):
+                reply = await exchange(master.master_id, record, action, expected)
             return reply, record.reason if reply.result == 'unknown' else None
-        except TimeoutResponseToMasterException:
+        except (TimeoutError, TimeoutResponseToMasterException):
             reason = 'timeout'
         except (RedisError, OSError):
             reason = 'transport'
@@ -268,7 +277,10 @@ class ConfigurationOperations:
         reply, reason = await self.send(master, record, action, expected)
         snapshot = reply.snapshot if reply else None
         result = await self.verify_result(record, reply)
-        if snapshot:
+        if result == 'unconfirmed' or (not snapshot and result in {'failed', 'conflict', 'invalid'}):
+            # A timeout can carry an old receipt. Require a fresh read before another write.
+            await self.service.record_configuration(master, requested, None, 'unavailable')
+        elif snapshot:
             # The first receipt of a restart confirms the saved values only.
             outcome = 'saved' if result == 'restarting' else result
             if outcome in {'saved', 'applied'}:
@@ -277,9 +289,6 @@ class ConfigurationOperations:
                 )
             else:
                 await self.service.record_configuration(master, requested, snapshot, None)
-        elif result == 'unconfirmed':
-            # Require a fresh read before accepting another write. Never replay a command.
-            await self.service.record_configuration(master, requested, None, 'unavailable')
 
         async def finish(tx: MongoTransaction) -> None:
             query = {
@@ -301,9 +310,9 @@ class ConfigurationOperations:
             return
 
     async def verify_result(self, record: OperationRecord, reply: BridgeConfigurationCommandResponse | None) -> str:
+        if utc_now() - record.requested_at >= CONFIRMATION_TIMEOUT:
+            return 'unconfirmed'
         if not reply or reply.result in {'unknown', 'restarting'}:
-            if utc_now() - record.requested_at >= CONFIRMATION_TIMEOUT:
-                return 'unconfirmed'
             return reply.result if reply else 'unknown'
         result = reply.result
         snapshot = reply.snapshot

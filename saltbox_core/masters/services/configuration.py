@@ -16,6 +16,8 @@ from saltbox_sdk.utilities.helpers import utc_now
 
 # Two missed five-minute Bridge checks.
 STALE_AFTER = timedelta(minutes=10)
+ACTIVE = ('sending', 'restarting', 'unknown')
+CONFIRMATION_TIMEOUT = timedelta(minutes=3)
 SECTIONS: tuple[Literal['salt', 'bridge'], ...] = ('salt', 'bridge')
 SOURCES: tuple[Literal['running', 'saved'], ...] = ('running', 'saved')
 
@@ -45,6 +47,7 @@ def editor_fields(section: str, name: str) -> dict[str, Any]:
         maximum = MAX_LOOP_INTERVAL
     if name in {
         'loop_interval',
+        'maintenance_interval',
         'worker_threads',
         'runner_batch_size',
         'max_count_of_gather_minions',
@@ -117,18 +120,30 @@ def configuration_view(master: MasterConfigurationProjection) -> MasterConfigura
     state = master.configuration
     snapshot = state.snapshot if state else None
     confirmed = state.confirmed_at if state else None
-    stale = confirmed is None or utc_now() - confirmed >= STALE_AFTER or bool(state and state.error)
+    now = utc_now()
+    operation = master.configuration_operation
+    waiting = bool(operation and operation.result in ACTIVE)
+    error = state.error if state else None
+    if waiting and operation and now - operation.requested_at >= CONFIRMATION_TIMEOUT:
+        # A browser that was closed during restart must see the timeout on its first GET.
+        operation = operation.model_copy(update={'result': 'unconfirmed', 'reason': 'timeout'})
+        error = 'unavailable'
+    stale = confirmed is None or now - confirmed >= STALE_AFTER or bool(error)
     return MasterConfigurationView(
         editable=bool(
-            master.status == MasterStatus.ACCEPTED and snapshot and snapshot.write_protocol == 2 and not stale
+            master.status == MasterStatus.ACCEPTED
+            and snapshot
+            and snapshot.write_protocol == 2
+            and not stale
+            and not waiting
         ),
         edit_token=snapshot.source_revision if snapshot else None,
         catalog=snapshot.catalog if snapshot else None,
-        operation=master.configuration_operation,
+        operation=operation,
         revision=state.revision if state else 0,
         checked_at=state.checked_at if state else None,
         confirmed_at=confirmed,
-        error=state.error if state else None,
+        error=error,
         stale=stale and confirmed is not None,
         salt_version=snapshot.salt_version if snapshot else None,
         bridge_version=snapshot.bridge_version if snapshot else None,
