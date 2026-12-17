@@ -4,13 +4,14 @@ from pymongo import AsyncMongoClient
 from pymongo.errors import OperationFailure
 from redis.exceptions import LockError
 
+from saltbox_core.tasks.exceptions import IncompatiblePolicyDependenciesException, PolicyTreeLockException
 from saltbox_core.tasks.schemas.base.base_task import RestartFailedBody
 from saltbox_core.tasks.schemas.policy.policy import PolicyParentSchema, PolicyShortForUpdateSchema, PolicyUpdateSchema
 from saltbox_core.tasks.tasks_watcher import TasksWatcher
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
-from saltbox_sdk.exceptions import SaltBoxBaseException, SaltBoxValidationException
+from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.helpers import utc_now
 
 pytestmark = pytest.mark.asyncio
@@ -40,7 +41,7 @@ async def conflict(mocked_db, mocker):
 @pytest.mark.parametrize('action', ['run', 'restart_failed'])
 async def test_conflict_forbids_all_runs(conflict, action):
     policy_service, policy = conflict
-    with pytest.raises(SaltBoxBaseException) as error:
+    with pytest.raises(IncompatiblePolicyDependenciesException) as error:
         if action == 'run':
             await policy_service.run(policy.id)
         else:
@@ -217,9 +218,10 @@ async def test_policy_upsert_only_rejects_dependency_changes(conflict):
 async def test_lock_failure_prevents_assignment(conflict):
     policy_service, policy = conflict
     policy_service.rdb.lock.return_value.__aenter__.side_effect = LockError('busy')
-    with pytest.raises(SaltBoxBaseException) as error:
+    with pytest.raises(PolicyTreeLockException) as error:
         await policy_service.update(policy.id, {'parent_id': PyObjectId(), 'condition': 'any'})
     assert error.value.status_code == 503
+    assert isinstance(error.value.__cause__, LockError)
     policy_service.repo.update.assert_not_awaited()
 
 

@@ -4,12 +4,24 @@ from itertools import permutations
 import pytest
 from pydantic import ValidationError
 
+from saltbox_core.tasks.exceptions import PolicyTreeCycleError
 from saltbox_core.tasks.policy_ordering import PolicyExecutionInfo, PolicyExecutionQueue, PolicyTree
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
 from saltbox_core.tasks.schemas.policy.minion import PolicyForMinionSchema
 from saltbox_core.tasks.schemas.policy.policy import PolicyCreateRequestSchema, PolicySafeUpdateSchema
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.utilities.helpers import utc_now
+
+
+def test_policy_tree_rejects_cycle():
+    policy_id = PyObjectId()
+    policy = PolicyForMinionSchema(_id=policy_id, parent_id=policy_id, created=utc_now())
+
+    with pytest.raises(PolicyTreeCycleError) as error:
+        PolicyTree([policy]).get_ordered_ids()
+
+    assert error.value.status_code == 422
+    assert error.value.detail == 'Cycle in policy tree'
 
 
 def test_policy_order():

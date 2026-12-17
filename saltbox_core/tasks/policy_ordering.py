@@ -2,16 +2,12 @@ from collections import defaultdict
 from collections.abc import Iterable
 from typing import NamedTuple
 
+from saltbox_core.tasks.exceptions import PolicyTreeCycleError
 from saltbox_core.tasks.schemas.policy.minion import PolicyForMinionSchema, PolicyMinionStatusCode
 from saltbox_core.tasks.schemas.policy.policy import PolicyCondition, PolicyForCollectionSchema
 from saltbox_core.tasks.schemas.policy.status import PolicyStatusCode
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
-from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.tree import iter_bfs
-
-
-class PolicyTreeCycleError(SaltBoxValidationException):
-    detail = 'Cycle in policy tree'
 
 
 class PolicyTree:

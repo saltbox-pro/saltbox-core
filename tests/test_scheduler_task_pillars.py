@@ -35,12 +35,9 @@ async def test_scheduled_task_saves_pillars_without_saving_defaults(mocked_db, m
     async with app.lifespan(context):
         service = context.get('task_service')
         mocker.patch.object(service.collections_service, 'get', return_value=mocker.Mock(id=collection_id))
-        template = mocker.Mock(id=template_id, defaults=None, fun='state.apply', secret_pillars=[])
+        template = mocker.Mock(id=template_id, defaults=None, fun='state.apply', json_schema={}, secret_pillars=[])
         template.name = 'test.random_result'
         mocker.patch.object(service.task_template_service, 'get', return_value=template)
-        mocker.patch.object(
-            service.task_template_service, 'get_validated_data', side_effect=lambda template_id, data: data
-        )
         mocker.patch.object(
             service,
             'get',

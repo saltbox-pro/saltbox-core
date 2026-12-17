@@ -1,7 +1,7 @@
 from pydantic import BaseModel, Field
 
 from saltbox_core.tasks.schemas.base.base_task import (
-    BaseTargetingMastersBody,
+    BaseTargetingMastersRequestSchema,
     BaseTargetingSchema,
     BaseTaskBulkStopResult,
     BaseTaskCreateInputSchema,
@@ -54,7 +54,7 @@ class TaskTargetingSchema(BaseTargetingSchema):
     minions: list[TaskTargetMinion] = Field(title='Minions', default_factory=list)
 
 
-class TaskTargetingMastersBody(BaseTargetingMastersBody[TaskTargetingSchema]): ...
+class TaskTargetingMastersRequestSchema(BaseTargetingMastersRequestSchema[TaskTargetingSchema]): ...
 
 
 class TaskCreateRequestSchema(BaseTaskCreateRequestSchema[TaskTargetingSchema]): ...

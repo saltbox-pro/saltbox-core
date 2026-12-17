@@ -19,7 +19,7 @@ from saltbox_core.task_templates.schemas.template import TaskTemplateModel
 from saltbox_core.task_templates.services.template import TaskTemplateService
 from saltbox_core.tasks.repositories.base.base_task import BaseTaskRepository
 from saltbox_core.tasks.schemas.base.base_task import (
-    BaseTargetingMastersBody,
+    BaseTargetingMastersRequestSchema,
     BaseTargetingSchema,
     BaseTaskCreateInputSchema,
     BaseTaskCreateSchema,
@@ -114,7 +114,7 @@ class BaseTaskService[
         }.get(action)
 
     async def __parse_salt_fun_params(
-        self, data: InputT, task_template: TaskTemplateModel | None = None
+        self, data: InputT, task_template: TaskTemplateModel | None, *, session: MongoAsyncClientSession
     ) -> tuple[str, list | None, dict | None]:
         task_data: dict = {}
         if data.data and data.data.args:
@@ -122,15 +122,12 @@ class BaseTaskService[
         if data.data and data.data.kwargs:
             task_data['kwargs'] = data.data.kwargs
 
-        if not task_template and data.task_template_id:
-            task_template = await self.task_template_service.get(query=data.task_template_id)
-
         if task_template:
             fun = task_template.fun
 
             try:
                 validated_data = await self.task_template_service.get_validated_data(
-                    template_id=task_template.id, data=task_data
+                    template_id=task_template.id, data=task_data, session=session
                 )
             except JsonSchemaValidationError as err:
                 raise SaltBoxValidationException(str(err)) from err
@@ -153,12 +150,14 @@ class BaseTaskService[
 
         return fun, task_arg, task_kwarg
 
-    async def __get_target_collection(self, data: BaseTargetingSchema) -> CollectionModel:
+    async def __get_target_collection(
+        self, data: BaseTargetingSchema, *, session: MongoAsyncClientSession | None = None
+    ) -> CollectionModel:
         try:
             if data.collection_slug:
-                return await self.collections_service.get_by_slug(slug=data.collection_slug)
+                return await self.collections_service.get_by_slug(slug=data.collection_slug, session=session)
             if data.collection_id:
-                return await self.collections_service.get(query=data.collection_id)
+                return await self.collections_service.get(query=data.collection_id, session=session)
         except ObjectNotFoundException as e:
             msg = 'Collection not found'
             raise SaltBoxValidationException(msg) from e
@@ -166,8 +165,10 @@ class BaseTaskService[
         msg = 'Collection must be provided'
         raise SaltBoxValidationException(msg)
 
-    async def __parse_input_create_schema(self, data: InputT) -> tuple[BaseTaskCreateSchema, dict[str, Any]]:
-        collection = await self.__get_target_collection(data.targeting)
+    async def __parse_input_create_schema(
+        self, data: InputT, *, session: MongoAsyncClientSession
+    ) -> tuple[BaseTaskCreateSchema, dict[str, Any]]:
+        collection = await self.__get_target_collection(data.targeting, session=session)
 
         task_template: TaskTemplateModel | None = None
 
@@ -179,12 +180,14 @@ class BaseTaskService[
         }
 
         if data.task_template_id:
-            task_template = await self.task_template_service.get(query=data.task_template_id)
+            task_template = await self.task_template_service.get(query=data.task_template_id, session=session)
 
             if task_template.defaults:
                 task_defaults.update(task_template.defaults.model_dump())
 
-        fun, task_arg, task_kwarg = await self.__parse_salt_fun_params(data=data, task_template=task_template)
+        fun, task_arg, task_kwarg = await self.__parse_salt_fun_params(
+            data=data, task_template=task_template, session=session
+        )
 
         if task_kwarg:
             pillars = task_kwarg.pop('pillar', {})
@@ -243,7 +246,7 @@ class BaseTaskService[
         return [target_collection.full_query] if target_collection.full_query else []
 
     async def get_targeting_masters(
-        self, data: BaseTargetingMastersBody[TargetingT]
+        self, data: BaseTargetingMastersRequestSchema[TargetingT]
     ) -> list[TaskTargetingMasterSchema]:
         if data.task_template_id:
             try:
@@ -350,7 +353,7 @@ class BaseTaskService[
             try:
                 save_pillars_as_default = validated_data.save_pillars_as_default
                 logger.debug(f'Save as default: {save_pillars_as_default}')
-                creation_data, pillars = await self.__parse_input_create_schema(data=validated_data)
+                creation_data, pillars = await self.__parse_input_create_schema(data=validated_data, session=s)
                 await self._validate_create(validated_data, creation_data.target_collection_id, s)
 
                 task_id = await self.repo.create(data=creation_data, session=s)

@@ -35,6 +35,8 @@ def test_entity_contracts(openapi, prefix, path_id, is_policy):
     assert ('finished' in status_codes) != is_policy
     for suffix in ('', '/targeting/masters'):
         request = resolve(paths[prefix + suffix]['post']['requestBody']['content']['application/json']['schema'])
+        if suffix:
+            assert request['title'] == f'{entity.capitalize()}TargetingMastersRequestSchema'
         assert 'targeting' in request['required']
         target = resolve(request['properties']['targeting'])
         assert ('query' in target['properties']) != is_policy

@@ -150,13 +150,19 @@ async def test_incomplete_queue_is_not_dispatched(watcher, mocker):
 
 @pytest.mark.parametrize('kind', ['task_service', 'policy_service'])
 @pytest.mark.parametrize('failure', ['status', 'clients', None])
-async def test_create_is_atomic_and_notifies_only_after_commit(watcher, mocker, kind, failure):
+@pytest.mark.parametrize('use_template', [False, True])
+async def test_create_is_atomic_and_notifies_only_after_commit(watcher, mocker, kind, failure, use_template):
     service = getattr(watcher, kind)
     key, scope = PyObjectId(), PyObjectId()
-    mocker.patch.object(service.collections_service, 'get', return_value=mocker.Mock(id=scope, full_query={}))
+    template_id = PyObjectId() if use_template else None
+    template = mocker.Mock(id=template_id, fun='test.ping', defaults=None, json_schema={}, secret_pillars=[])
+    read_template = mocker.patch.object(service.task_template_service, 'get', return_value=template)
+    collection = mocker.Mock(id=scope, full_query={})
+    read_by_id = mocker.patch.object(service.collections_service, 'get', return_value=collection)
+    read_by_slug = mocker.patch.object(service.collections_service, 'get_by_slug', return_value=collection)
     owner = mocker.patch.object(service.repo, 'create', return_value=key)
     mocker.patch.object(
-        service, 'get', return_value=mocker.Mock(id=key, target_collection_id=scope, task_template_id=None)
+        service, 'get', return_value=mocker.Mock(id=key, target_collection_id=scope, task_template_id=template_id)
     )
     status = mocker.patch.object(service.task_status_service, 'create')
     mocker.patch.object(service.task_minion_service, 'get_list', return_value=[])
@@ -169,7 +175,14 @@ async def test_create_is_atomic_and_notifies_only_after_commit(watcher, mocker, 
 
     async with AsyncMongoClient(connect=False) as client:
         mocker.patch('saltbox_sdk.db.mongo.config._get_mongo_client', return_value=client)
-        data = {'fun': 'test.ping', 'targeting': {'collection_id': scope}, 'user': SYSTEM_SHORT_USER}
+        if use_template:
+            data = {
+                'task_template_id': template_id,
+                'targeting': {'collection_slug': 'root'},
+                'user': SYSTEM_SHORT_USER,
+            }
+        else:
+            data = {'fun': 'test.ping', 'targeting': {'collection_id': scope}, 'user': SYSTEM_SHORT_USER}
         if failure:
             with pytest.raises(RuntimeError, match='write failed'):
                 await service.create(data)
@@ -183,6 +196,17 @@ async def test_create_is_atomic_and_notifies_only_after_commit(watcher, mocker, 
 
         transaction = owner.await_args.kwargs['session']
         assert transaction is not None and status.await_args.kwargs['session'] is transaction
+        if use_template:
+            read_by_slug.assert_awaited_once_with(slug='root', session=transaction)
+            assert read_template.await_args_list == [
+                mocker.call(query=template_id, session=transaction),
+                mocker.call(query={'_id': template_id}, session=transaction),
+                mocker.call(query=template_id, session=transaction),
+            ]
+        else:
+            read_by_id.assert_any_await(query=scope, session=transaction)
+            read_template.assert_not_awaited()
+        assert all(call.kwargs.get('session') is transaction for call in read_by_id.await_args_list)
         if failure == 'status':
             clients.assert_not_awaited()
         else:

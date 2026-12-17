@@ -16,7 +16,7 @@ from saltbox_core.minion_collections.schemas.collection import (
     CollectionCreateSchema,
     CollectionFlatListItemSchema,
     CollectionModel,
-    CollectionOrderNode,
+    CollectionOrderNodeSchema,
     CollectionTreeNodeSchema,
     CollectionUpdateSchema,
 )
@@ -71,7 +71,9 @@ class CollectionService(
         return await self.repo.get(query={'slug': slug}, session=session)
 
     async def _load_execution_order(self) -> dict[PyObjectId, int]:
-        tree = await self.get_tree(projection_model=CollectionOrderNode, sort={**self.TREE_SORT, '_id': SortOrder.ASC})
+        tree = await self.get_tree(
+            projection_model=CollectionOrderNodeSchema, sort={**self.TREE_SORT, '_id': SortOrder.ASC}
+        )
         return {node.id: rank for rank, node in enumerate(iter_bfs(tree, lambda node: node.children))}
 
     async def get_execution_order(self, *, use_cache: bool = True) -> dict[PyObjectId, int]:

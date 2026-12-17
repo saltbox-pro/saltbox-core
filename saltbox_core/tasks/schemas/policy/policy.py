@@ -4,7 +4,7 @@ from typing import Self
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from saltbox_core.tasks.schemas.base.base_task import (
-    BaseTargetingMastersBody,
+    BaseTargetingMastersRequestSchema,
     BaseTargetingSchema,
     BaseTaskBulkStopResult,
     BaseTaskCreateInputSchema,
@@ -36,7 +36,7 @@ class PolicyOrderingFieldsMixin(TreeMixin):
     condition: PolicyCondition | None = None
 
 
-class PolicyDependencyInput(PolicyOrderingFieldsMixin):
+class PolicyDependencySchema(PolicyOrderingFieldsMixin):
     @model_validator(mode='after')
     def validate_dependency(self) -> Self:
         if (self.parent_id is None) != (self.condition is None):
@@ -90,13 +90,13 @@ class PolicyForCollectionSchema(
 class PolicyTargetingSchema(BaseTargetingSchema): ...
 
 
-class PolicyTargetingMastersBody(BaseTargetingMastersBody[PolicyTargetingSchema]): ...
+class PolicyTargetingMastersRequestSchema(BaseTargetingMastersRequestSchema[PolicyTargetingSchema]): ...
 
 
-class PolicyCreateRequestSchema(BaseTaskCreateRequestSchema[PolicyTargetingSchema], PolicyDependencyInput): ...
+class PolicyCreateRequestSchema(BaseTaskCreateRequestSchema[PolicyTargetingSchema], PolicyDependencySchema): ...
 
 
-class PolicyCreateInputSchema(BaseTaskCreateInputSchema[PolicyTargetingSchema], PolicyDependencyInput): ...
+class PolicyCreateInputSchema(BaseTaskCreateInputSchema[PolicyTargetingSchema], PolicyDependencySchema): ...
 
 
 class PolicyBulkStopBody(BaseModel):
@@ -110,7 +110,7 @@ class PolicyBulkStopResult(BaseTaskBulkStopResult[PolicyStatusCode]):
 class PolicyListResponseSchema(PolicyModel): ...
 
 
-class PolicySafeUpdateSchema(BaseTaskSafeUpdateSchema, PolicyDependencyInput):
+class PolicySafeUpdateSchema(BaseTaskSafeUpdateSchema, PolicyDependencySchema):
     model_config = ConfigDict(extra='forbid')
 
     @model_validator(mode='after')

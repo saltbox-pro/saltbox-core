@@ -2,7 +2,8 @@ from collections import defaultdict
 from typing import override
 
 from saltbox_core.config import logger
-from saltbox_core.tasks.policy_ordering import PolicyExecutionInfo, PolicyExecutionQueue, PolicyTreeCycleError
+from saltbox_core.tasks.exceptions import PolicyTreeCycleError
+from saltbox_core.tasks.policy_ordering import PolicyExecutionInfo, PolicyExecutionQueue
 from saltbox_core.tasks.schemas.base.status import TaskRunReason
 from saltbox_core.tasks.schemas.policy.minion import PolicyMinionForRequirementsCheckSchema, PolicyMinionStatusCode
 from saltbox_core.tasks.schemas.policy.policy import PolicyForLifespanModel, PolicyStatusOnlySchema

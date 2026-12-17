@@ -25,7 +25,7 @@ from saltbox_core.tasks.schemas.policy.policy import (
     PolicyListResponseSchema,
     PolicyModel,
     PolicySafeUpdateSchema,
-    PolicyTargetingMastersBody,
+    PolicyTargetingMastersRequestSchema,
 )
 from saltbox_core.tasks.schemas.policy.status import PolicyStatusModel
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
@@ -115,7 +115,7 @@ async def policy_create(
     ).model_dump(by_alias=True),
 )
 async def policy_targeting_masters(
-    body: Annotated[PolicyTargetingMastersBody, Body()],
+    body: Annotated[PolicyTargetingMastersRequestSchema, Body()],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> list[TaskTargetingMasterSchema]:
     return await policy_service.get_targeting_masters(body)

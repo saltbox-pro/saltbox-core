@@ -226,7 +226,7 @@ class BaseTaskCreateInputSchema[TargetingT: BaseTargetingSchema](
 ): ...
 
 
-class BaseTargetingMastersBody[TargetingT: BaseTargetingSchema](SortParams):
+class BaseTargetingMastersRequestSchema[TargetingT: BaseTargetingSchema](SortParams):
     model_config = ConfigDict(extra='forbid')
 
     targeting: TargetingT

@@ -26,7 +26,7 @@ from saltbox_core.tasks.schemas.task.task import (
     TaskListResponseSchema,
     TaskModel,
     TaskSafeUpdateSchema,
-    TaskTargetingMastersBody,
+    TaskTargetingMastersRequestSchema,
 )
 from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
 from saltbox_core.tasks.services.task.status import TaskStatusService, get_task_status_service
@@ -115,7 +115,7 @@ async def task_create(
     ).model_dump(by_alias=True),
 )
 async def task_targeting_masters(
-    body: Annotated[TaskTargetingMastersBody, Body()],
+    body: Annotated[TaskTargetingMastersRequestSchema, Body()],
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> list[TaskTargetingMasterSchema]:
     return await task_service.get_targeting_masters(body)

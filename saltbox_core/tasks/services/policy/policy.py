@@ -12,6 +12,7 @@ from saltbox_core.minion_collections.services.collection import CollectionServic
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
 from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
 from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
+from saltbox_core.tasks.exceptions import IncompatiblePolicyDependenciesException, PolicyTreeLockException
 from saltbox_core.tasks.policy_ordering import PolicyTree
 from saltbox_core.tasks.repositories.policy.policy import PolicyRepository, get_policy_repository
 from saltbox_core.tasks.schemas.base.minion import TaskMinionInnerIdOnly
@@ -33,7 +34,7 @@ from saltbox_core.tasks.services.policy.status import PolicyStatusService, get_p
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.redis.config import get_redis
-from saltbox_sdk.exceptions import ObjectNotFoundException, SaltBoxBaseException, SaltBoxValidationException
+from saltbox_sdk.exceptions import ObjectNotFoundException, SaltBoxValidationException
 
 
 class PolicyService(
@@ -104,8 +105,7 @@ class PolicyService(
             async with self.rdb.lock(f'policy-tree:{parent.target_collection_id}', timeout=60, blocking_timeout=5):
                 yield
         except RedisError as exc:
-            msg = 'Cannot lock the policy tree. Retry the change.'
-            raise SaltBoxBaseException(detail=msg, status_code=503) from exc
+            raise PolicyTreeLockException from exc
 
     @override
     async def update_or_create(
@@ -128,11 +128,7 @@ class PolicyService(
 
     def _validate_run(self, task: PolicyShortForUpdateSchema) -> None:
         if task.status.data.get('reason') == 'incompatible_dependencies':
-            msg = (
-                'Incompatible policy dependencies. Review status.data.requirements '
-                'and save parent_id and condition before starting.'
-            )
-            raise SaltBoxBaseException(detail=msg, status_code=409)
+            raise IncompatiblePolicyDependenciesException
 
     def _status_after_edit(self, task: PolicyShortForUpdateSchema, fields: set[str]) -> PolicyStatusCreateSchema | None:
         if self.transactional_fields <= fields and task.status.data.get('reason') == 'incompatible_dependencies':
