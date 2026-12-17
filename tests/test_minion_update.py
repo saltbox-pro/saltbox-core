@@ -90,6 +90,19 @@ async def test_process_grains_sets_last_activity(minion_service, mocked_db):
     assert mocked_db['minions'].collection.find_one({'minion_id': 'new'})['last_activity'] is not None
 
 
+async def test_grains_keep_latest_event_within_registration(minion_service, mocked_db):
+    oid = await _create_minion(mocked_db, 'existing')
+    latest = datetime(2026, 1, 1, 10, 5, tzinfo=UTC)
+    earlier = latest.replace(minute=0)
+
+    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 13'}, stamp=latest)
+    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 12'}, stamp=earlier)
+    assert _minion(mocked_db, oid)['grains']['os'] == 'Debian 13'
+
+    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 14'}, stamp=latest.replace(minute=6))
+    assert _minion(mocked_db, oid)['grains']['os'] == 'Debian 14'
+
+
 async def test_delayed_grains_are_bound_to_the_registration(minion_service, mocked_db):
     old = datetime(2026, 1, 1, tzinfo=UTC)
     registration = datetime(2026, 1, 2, tzinfo=UTC)

@@ -176,7 +176,7 @@ async def test_manual_file_change_can_be_applied_or_edited(controller, mocked_db
     from uuid import uuid4
 
     from saltbox_core.masters.exceptions import MasterServiceException
-    from saltbox_core.masters.services.configuration_operations import build_changes
+    from saltbox_core.masters.services.configuration_operations import ConfigurationOperations, build_changes
 
     service, master = controller
     mocked_db['master'].collection.update_one(
@@ -203,8 +203,37 @@ async def test_manual_file_change_can_be_applied_or_edited(controller, mocked_db
     applied = await service.get_configuration(master.master_id)
     assert not any(row.pending for row in applied.parameters)
     with pytest.raises(MasterServiceException) as error:
-        build_changes(applied, apply.model_copy(update={'revision': applied.revision}))
+        await ConfigurationOperations(service).submit(
+            master.master_id, apply.model_copy(update={'revision': applied.revision}), 'alice'
+        )
     assert error.value.status_code == 409
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['apply', 'save_apply'])
+async def test_applied_configuration_does_not_trigger_restart(controller, mocker, action):
+    from uuid import uuid4
+
+    from saltbox_core.masters.exceptions import ConfigurationConflictException
+    from saltbox_core.masters.services import configuration_operations as control
+
+    service, master = controller
+    state = snapshot(60, 60)
+    state.running.bridge['expire'] = 0
+    await service.record_configuration(master, 1, state, None)
+    dispatch = mocker.patch.object(control.ConfigurationOperations, 'dispatch')
+    request = ConfigurationUpdateRequestSchema(
+        revision=1,
+        operation_id=uuid4(),
+        action=action,
+        changes=[] if action == 'apply' else [{'section': 'salt', 'name': 'loop_interval', 'value': 60}],
+    )
+
+    with pytest.raises(ConfigurationConflictException):
+        await control.ConfigurationOperations(service).submit(master.master_id, request, 'alice')
+    dispatch.assert_not_awaited()
+    view = await service.get_configuration(master.master_id)
+    assert view.revision == 1 and view.editable and view.operation is None
 
 
 @pytest.mark.asyncio

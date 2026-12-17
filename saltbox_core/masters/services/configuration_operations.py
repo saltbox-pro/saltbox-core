@@ -121,9 +121,6 @@ def build_changes(view: MasterConfigurationView, body: ConfigurationUpdateReques
     if body.action != 'apply' and not body.changes:
         msg = 'Empty change set'
         raise InvalidConfigurationException(msg)
-    if body.action == 'apply' and not any(row.pending for row in view.parameters):
-        msg = 'No applicable configuration'
-        raise ConfigurationConflictException(msg)
     try:
         options = ConfigurationValues.model_validate(changes)
         saved = {row.name: row.values.get('saved') for row in view.parameters if row.section == 'salt'}
@@ -222,6 +219,14 @@ class ConfigurationOperations:
             except ValidationError:
                 msg = 'Invalid combined configuration'
                 raise InvalidConfigurationException(msg) from None
+            if (
+                body.action in {'apply', 'save_apply'}
+                and target == version.snapshot.saved
+                and not any(row.pending for row in view.parameters)
+            ):
+                msg = 'No applicable configuration'
+                raise ConfigurationConflictException(msg)
+
             new = target != version.target.saved
             if new:
                 version = MasterConfigurationModel(
