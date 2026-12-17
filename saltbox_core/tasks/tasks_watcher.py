@@ -50,65 +50,67 @@ from saltbox_sdk.utilities.helpers import utc_now
 class TasksWatcher:
     def __init__(self, rdb: Redis) -> None:
         db = get_mongo_db()
-        collection_repo = get_collection_repository(db)
-        collections = get_collection_service(collection_repo)
-        extra_data = get_extra_data_repository(db, get_extra_data_category_repository(db))
-        minion_service = get_minion_service(get_minion_repository(db, extra_data, collection_repo))
-        templates = get_task_tpl_service(get_task_template_repository(db), get_pillar_repository(db))
-        masters = get_master_service(get_master_repository(db))
-        returns = get_job_return_service(rdb=rdb, repo=get_job_return_repository(db, rdb))
-        jobs = get_job_service(
+        collection_repository = get_collection_repository(db)
+        collection_service = get_collection_service(collection_repository, rdb)
+        extra_data_repository = get_extra_data_repository(db, get_extra_data_category_repository(db))
+        minion_service = get_minion_service(get_minion_repository(db, extra_data_repository, collection_repository))
+        task_template_service = get_task_tpl_service(get_task_template_repository(db), get_pillar_repository(db))
+        master_service = get_master_service(get_master_repository(db))
+        job_return_service = get_job_return_service(rdb=rdb, repo=get_job_return_repository(db, rdb))
+        job_service = get_job_service(
             rdb=rdb,
             job_repository=get_job_repository(db),
-            task_template_service=templates,
-            job_return_service=returns,
-            master_service=masters,
+            task_template_service=task_template_service,
+            job_return_service=job_return_service,
+            master_service=master_service,
         )
 
-        task_repo = get_task_repository(db)
-        task_minions = get_task_minion_service(get_task_minion_repository(db), rdb, task_repo)
-        self.tasks = get_task_service(
-            repo=task_repo,
+        task_repository = get_task_repository(db)
+        task_minion_service = get_task_minion_service(get_task_minion_repository(db), rdb, task_repository)
+        self.task_service = get_task_service(
+            task_repository=task_repository,
             rdb=rdb,
             task_status_service=get_task_status_service(get_task_status_repository(db)),
-            task_template_service=templates,
-            task_minion_service=task_minions,
-            collections_service=collections,
+            task_template_service=task_template_service,
+            task_minion_service=task_minion_service,
+            collections_service=collection_service,
             minion_service=minion_service,
-            job_service=jobs,
+            job_service=job_service,
         )
-        policy_repo = get_policy_repository(db)
-        policy_minions = get_policy_minion_service(get_policy_minion_repository(db), rdb, policy_repo, collection_repo)
-        self.policies = get_policy_service(
-            repo=policy_repo,
+        policy_repository = get_policy_repository(db)
+        policy_minion_service = get_policy_minion_service(
+            get_policy_minion_repository(db), rdb, policy_repository, collection_service
+        )
+        self.policy_service = get_policy_service(
+            policy_repository=policy_repository,
             rdb=rdb,
             task_status_service=get_policy_status_service(get_policy_status_repository(db)),
-            task_template_service=templates,
-            task_minion_service=policy_minions,
-            collections_service=collections,
+            task_template_service=task_template_service,
+            task_minion_service=policy_minion_service,
+            collections_service=collection_service,
             minion_service=minion_service,
-            job_service=jobs,
+            job_service=job_service,
         )
-        self.task_lifespan = TaskLifespanService(
-            service=self.tasks,
-            minions=task_minions,
-            other_minions=policy_minions,
-            master_service=masters,
-            job_return_service=returns,
+        self.task_lifespan_service = TaskLifespanService(
+            service=self.task_service,
+            minion_service=task_minion_service,
+            other_minion_service=policy_minion_service,
+            master_service=master_service,
+            job_return_service=job_return_service,
         )
-        self.policy_lifespan = PolicyLifespanService(
-            service=self.policies,
-            minions=policy_minions,
-            other_minions=task_minions,
-            master_service=masters,
-            job_return_service=returns,
+        self.policy_lifespan_service = PolicyLifespanService(
+            service=self.policy_service,
+            minion_service=policy_minion_service,
+            other_minion_service=task_minion_service,
+            master_service=master_service,
+            job_return_service=job_return_service,
         )
 
     @staticmethod
     async def release_locked_minions(service: BaseTaskService) -> None:
-        minions = service.task_minion_service
-        codes = minions.status_code_type
-        locked = await minions.get_list(
+        minion_service = service.task_minion_service
+        codes = minion_service.status_code_type
+        locked = await minion_service.get_list(
             query={
                 'status': codes.in_work,
                 'start_last_dt': {'$lt': utc_now() - timedelta(seconds=SETTINGS.tasks_locked_minion_min_age)},
@@ -130,37 +132,57 @@ class TasksWatcher:
 
             query = {'_id': minion.id, 'status': codes.in_work}
             try:
-                await minions.update(query=query, data=data)
+                await minion_service.update(query=query, data=data)
             except (ObjectNotFoundException, ObjectUpdateException):
-                if await minions.exists(query):
+                if await minion_service.exists(query):
                     raise
                 continue
             logger.warning('Releasing locked %s client %s as %s', service.object_channel, minion.id, data['status'])
 
     async def process_active(self) -> None:
-        tasks = await self.tasks.get_list(
-            query={'status.type': {'$in': self.tasks.status_code_type.get_active_codes()}},
+        tasks = await self.task_service.get_list(
+            query={'status.type': {'$in': self.task_service.status_code_type.get_active_codes()}},
             projection_model=TaskForLifespanModel,
         )
-        policies = await self.policies.get_list(
-            query={'status.type': {'$in': self.policies.status_code_type.get_active_codes()}},
+        policies = await self.policy_service.get_list(
+            query={'status.type': {'$in': self.policy_service.status_code_type.get_active_codes()}},
             projection_model=PolicyForLifespanModel,
         )
-        active: list[TaskForLifespanModel | PolicyForLifespanModel] = [*tasks, *policies]
+        active: list[TaskForLifespanModel | PolicyForLifespanModel] = []
+        for obj in [*tasks, *policies]:
+            if isinstance(obj, (TaskForLifespanModel, PolicyForLifespanModel)):
+                active.append(obj)
+            else:
+                logger.warning('Skipping unexpected watcher object of type %s', type(obj).__name__)
         active.sort(key=lambda obj: obj.id)
+
+        # A later policy must see all predecessors even on a newly joined client.
+        try:
+            updated = await self.policy_lifespan_service.prepare(
+                [obj for obj in active if isinstance(obj, PolicyForLifespanModel)]
+            )
+        except Exception:
+            updated = set()
+            logger.exception('Failed to prepare policy clients, skipping policy dispatch for this pass')
+            active = [
+                obj
+                for obj in active
+                if isinstance(obj, TaskForLifespanModel) or not self.policy_lifespan_service.needs_preparation(obj)
+            ]
+
         for obj in active:
             if isinstance(obj, TaskForLifespanModel):
-                await self.task_lifespan.process(obj)
-            else:
-                await self.policy_lifespan.process(obj)
+                await self.task_lifespan_service.process(obj)
+            elif isinstance(obj, PolicyForLifespanModel):
+                await self.policy_lifespan_service.process(obj, minions_added=obj.id in updated)
 
     async def process(self) -> None:
         interval = timedelta(seconds=SETTINGS.tasks_locked_minions_check_interval)
         last_check = utc_now() - interval
         while True:
             if utc_now() - last_check >= interval:
-                await self.release_locked_minions(self.tasks)
-                await self.release_locked_minions(self.policies)
+                await self.release_locked_minions(self.task_service)
+                await self.release_locked_minions(self.policy_service)
                 last_check = utc_now()
             await self.process_active()
             await asyncio.sleep(1)

@@ -20,6 +20,7 @@ from saltbox_sdk.db.mongo.aggregations import (
 )
 from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository, ProjectionModel
+from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.redis.config import get_redis
 
 
@@ -116,6 +117,21 @@ class JobReturnRepository(BaseMongoRepository[JobReturnModel]):
     def __init__(self, database: AsyncDatabase, rdb: Redis):
         self.rdb: Redis = rdb
         super().__init__(database=database)
+
+    async def _insert_many(
+        self, documents: list[dict[str, Any]], *, session: MongoAsyncClientSession | None
+    ) -> list[PyObjectId]:
+        # Replayed Salt events must not overwrite a result already received from the minion.
+        operations = []
+        for document in documents:
+            key = {field: document.pop(field) for field in ('jid', 'salt_master', 'minion_id')}
+            operations.append(pymongo.UpdateOne(key, {'$setOnInsert': document}, upsert=True))
+        result = await self.collection.bulk_write(operations, ordered=False, session=session)
+        return list((result.upserted_ids or {}).values())
+
+    @staticmethod
+    def _partial_insert_ids(documents: list[dict[str, Any]], details: dict[str, Any]) -> list[PyObjectId]:
+        return [entry['_id'] for entry in details.get('upserted', [])]
 
     async def prepare_object_data(
         self,

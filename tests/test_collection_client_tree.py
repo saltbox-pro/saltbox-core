@@ -9,9 +9,9 @@ from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 
 
 @pytest.mark.asyncio
-async def test_client_tree_availability(mocked_db):
+async def test_client_tree_availability(mocked_db, mocker):
     repo = CollectionRepository(mocked_db)
-    service = CollectionService(repo)
+    service = CollectionService(repo, mocker.Mock())
     root = await repo.create({'title': 'Root', 'slug': 'root'})
     parent = await repo.create({'title': 'Parent', 'slug': 'parent', 'parent_id': root})
     leaf = await repo.create({'title': 'Leaf', 'slug': 'leaf', 'parent_id': parent})

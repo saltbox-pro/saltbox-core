@@ -34,7 +34,6 @@ class BaseTaskStatusShort[StatusCodeT: BaseTaskStatusCode](CreatedModifiedMixin)
 
 class BaseTaskReadOnlyFieldsMixin(SourceMixin):
     target_collection_id: PyObjectId = Field(title='Target ID')
-    target_query: dict[str, Any] = Field(title='Target query', default={})
 
     task_template_id: PyObjectId | None = Field(title='Task template id', default=None)
 
@@ -165,14 +164,14 @@ class TaskData(BaseModel):  # type: ignore[no-redef]
     kwargs: dict[str, Any] | None = Field(title='Kwarg', default=None)
 
 
-class TaskTargetingSchema(BaseModel):
+class BaseTargetingSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
     collection_id: PyObjectId | None = Field(title='Collection ID', default=None)
     collection_slug: str | None = Field(title='Collection slug', default=None)
-    query: dict = Field(title='Query', default={})
-    minions: list[TaskTargetMinion] = Field(title='Minions', default=[])
 
     @model_validator(mode='after')
-    def validate_collection(self) -> 'TaskTargetingSchema':
+    def validate_collection(self) -> Self:
         if self.collection_id is None and self.collection_slug is None:
             msg = 'One of `collection_id` or `collection_slug` must be set'
             raise SaltBoxValidationException(msg)
@@ -184,7 +183,10 @@ class TaskTargetingSchema(BaseModel):
         return self
 
 
-class BaseTaskCreateRequestSchema(TaskTargetingSchema):
+class BaseTaskCreateRequestSchema[TargetingT: BaseTargetingSchema](BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    targeting: TargetingT
     description: str = Field(title='Description', default='')
 
     task_template_id: PyObjectId | None = Field(title='Task template id', default=None)
@@ -219,10 +221,15 @@ class TaskCreateInputFieldsMixin(SourceMixin):
     user: UserShort
 
 
-class BaseTaskCreateInputSchema(BaseTaskCreateRequestSchema, TaskCreateInputFieldsMixin): ...
+class BaseTaskCreateInputSchema[TargetingT: BaseTargetingSchema](
+    BaseTaskCreateRequestSchema[TargetingT], TaskCreateInputFieldsMixin
+): ...
 
 
-class TaskTargetingMastersBody(TaskTargetingSchema, SortParams):
+class BaseTargetingMastersRequestSchema[TargetingT: BaseTargetingSchema](SortParams):
+    model_config = ConfigDict(extra='forbid')
+
+    targeting: TargetingT
     task_template_id: PyObjectId | None = Field(title='Task template id', default=None)
 
 
@@ -260,7 +267,7 @@ class BaseTaskSafeUpdateSchema(BaseModel):
     ttl_jobs: int | None = Field(title='TTL of jobs created by this task', ge=0, le=SETTINGS.jobs_max_ttl, default=None)
     ttl_task: int | None = Field(title='TTL of the task itself', ge=0, default=None)
 
-    model_config = ConfigDict(extra='ignore')
+    model_config = ConfigDict(extra='forbid')
 
 
 # OPA

@@ -2,6 +2,7 @@ import mongomock
 import pytest
 
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
+from saltbox_core.minion_collections.services.collection import CollectionService
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
 from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
 from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
@@ -34,6 +35,7 @@ class AsyncMockCollection:
     def __init__(self, collection, mocker, database):
         self.collection = collection
         self.database = database
+        self.write_concern = collection.write_concern
         self._inserted_docs = {}  # for storing inserted documents
         self.mocker = mocker
 
@@ -94,7 +96,10 @@ class AsyncMockCollection:
                 lookup = stage['$lookup']
                 foreign = self.collection.database[lookup['from']]
                 for document in documents:
-                    query = {lookup['foreignField']: document[lookup['localField']]}
+                    value = document
+                    for field in lookup['localField'].split('.'):
+                        value = value[field]
+                    query = {lookup['foreignField']: value}
                     document[lookup['as']] = list(foreign.aggregate([{'$match': query}, *lookup.get('pipeline', [])]))
             elif '$unset' in stage:
                 for document in documents:
@@ -272,9 +277,10 @@ def task_minion_service(mocked_db, mocker):
 
 @pytest.fixture
 def policy_minion_service(mocked_db, mocker):
+    rdb = mocker.MagicMock()
     return PolicyMinionService(
         PolicyMinionRepository(mocked_db),
-        mocker.MagicMock(),
+        rdb,
         PolicyRepository(mocked_db),
-        CollectionRepository(mocked_db),
+        CollectionService(CollectionRepository(mocked_db), rdb),
     )

@@ -49,7 +49,7 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     master_repository = get_master_repository(db=mongo_db)
     master_service = get_master_service(repo=master_repository)
     collection_repository = get_collection_repository(db=mongo_db)
-    collection_service = get_collection_service(repo=collection_repository)
+    collection_service = get_collection_service(collection_repository=collection_repository, rdb=redis_db)
     extra_data_category_repository = get_extra_data_category_repository(db=mongo_db)
     extra_data_repository = get_extra_data_repository(
         db=mongo_db, extra_data_category_repository=extra_data_category_repository
@@ -90,7 +90,7 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
         master_service=master_service,
     )
     task_service = get_task_service(
-        repo=task_repository,
+        task_repository=task_repository,
         rdb=redis_db,
         task_status_service=task_status_service,
         task_template_service=task_template_service,

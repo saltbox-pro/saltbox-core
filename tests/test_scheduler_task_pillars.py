@@ -35,12 +35,9 @@ async def test_scheduled_task_saves_pillars_without_saving_defaults(mocked_db, m
     async with app.lifespan(context):
         service = context.get('task_service')
         mocker.patch.object(service.collections_service, 'get', return_value=mocker.Mock(id=collection_id))
-        template = mocker.Mock(id=template_id, defaults=None, fun='state.apply', secret_pillars=[])
+        template = mocker.Mock(id=template_id, defaults=None, fun='state.apply', json_schema={}, secret_pillars=[])
         template.name = 'test.random_result'
         mocker.patch.object(service.task_template_service, 'get', return_value=template)
-        mocker.patch.object(
-            service.task_template_service, 'get_validated_data', side_effect=lambda template_id, data: data
-        )
         mocker.patch.object(
             service,
             'get',
@@ -60,3 +57,38 @@ async def test_scheduled_task_saves_pillars_without_saving_defaults(mocked_db, m
     assert pillars[0]['pillarenv'] == f'task:{result["task_id"]}'
     assert pillars[0]['name'] == 'sleep'
     assert pillars[0]['value'] == sleep
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('nested', [True, False])
+async def test_scheduler_preserves_targeting(nested, mocker):
+    service = mocker.AsyncMock()
+    context = mocker.Mock()
+    context.get.return_value = service
+    targeting = {
+        'collection_slug': 'abc',
+        'query': {'grains.os': 'Ubuntu'},
+        'minions': [{'minion_id': 'a', 'salt_master': 'm'}],
+    }
+    data = {'targeting': targeting} if nested else targeting.copy()
+    message = RunTaskEventBusMessage(
+        sender='scheduler', task_id='1', process_id='2', fun='run_task', data={**data, 'fun': 'test.ping'}
+    )
+    await run_task_handler(message, context)
+    assert service.create.await_args.kwargs['data'].targeting.model_dump(exclude_none=True) == targeting
+
+
+@pytest.mark.asyncio
+async def test_scheduler_rejects_mixed_targets(mocker):
+    context = mocker.Mock()
+    context.get.return_value = mocker.AsyncMock()
+    message = RunTaskEventBusMessage(
+        sender='scheduler',
+        task_id='1',
+        process_id='2',
+        fun='run_task',
+        data={'targeting': {'collection_slug': 'root'}, 'query': {'grains.os': 'Ubuntu'}, 'fun': 'test.ping'},
+    )
+    with pytest.raises(ValueError, match='mix'):
+        await run_task_handler(message, context)
+    context.get.return_value.create.assert_not_called()

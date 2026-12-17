@@ -4,24 +4,25 @@ from datetime import datetime
 from redis import asyncio as aioredis
 
 from saltbox_core.config import logger
-from saltbox_core.jobs.repositories.job_repository import JobRepository
-from saltbox_core.jobs.repositories.job_return_repository import JobReturnRepository
+from saltbox_core.jobs.repositories.job_repository import get_job_repository
+from saltbox_core.jobs.repositories.job_return_repository import get_job_return_repository
 from saltbox_core.jobs.schemas.job_return_schemas import JobReturnForJobWatcherSchema, JobReturnStatus
 from saltbox_core.jobs.schemas.job_schemas import JobSimpleWithSourceSchema, JobStatus
-from saltbox_core.jobs.services.job_return_service import JobReturnService
-from saltbox_core.jobs.services.job_services import JobService
-from saltbox_core.masters.repositories.master_repository import MasterRepository
+from saltbox_core.jobs.services.job_return_service import get_job_return_service
+from saltbox_core.jobs.services.job_services import get_job_service
+from saltbox_core.masters.repositories.master_repository import get_master_repository
 from saltbox_core.masters.services.master_service import get_master_service
-from saltbox_core.minion_collections.repositories.collection import CollectionRepository
+from saltbox_core.minion_collections.repositories.collection import get_collection_repository
+from saltbox_core.minion_collections.services.collection import get_collection_service
 from saltbox_core.pillars.repository import get_pillar_repository
-from saltbox_core.task_templates.repositories.template import TaskTemplateRepository
-from saltbox_core.task_templates.services.template import TaskTemplateService
-from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
-from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
-from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
-from saltbox_core.tasks.repositories.task.task import TaskRepository
-from saltbox_core.tasks.services.policy.minion import PolicyMinionService
-from saltbox_core.tasks.services.task.minion import TaskMinionService
+from saltbox_core.task_templates.repositories.template import get_task_template_repository
+from saltbox_core.task_templates.services.template import get_task_tpl_service
+from saltbox_core.tasks.repositories.policy.minion import get_policy_minion_repository
+from saltbox_core.tasks.repositories.policy.policy import get_policy_repository
+from saltbox_core.tasks.repositories.task.minion import get_task_minion_repository
+from saltbox_core.tasks.repositories.task.task import get_task_repository
+from saltbox_core.tasks.services.policy.minion import get_policy_minion_service
+from saltbox_core.tasks.services.task.minion import get_task_minion_service
 from saltbox_core.tasks.tiq_tasks import process_task_job_error
 from saltbox_core.tkq import shutdown_broker, startup_broker
 from saltbox_core.utilities.shutdown import run_until_sigterm
@@ -36,21 +37,22 @@ class JobsWatcher:
     def __init__(self, redis: aioredis.Redis) -> None:
         db = get_mongo_db()
 
-        task_template_service = TaskTemplateService(
-            repo=TaskTemplateRepository(db), pillar_repo=get_pillar_repository(db=db)
+        task_template_service = get_task_tpl_service(get_task_template_repository(db), get_pillar_repository(db))
+        collection_service = get_collection_service(get_collection_repository(db), redis)
+        self.task_minion_service = get_task_minion_service(
+            get_task_minion_repository(db), redis, get_task_repository(db)
         )
-        self.task_minions = TaskMinionService(TaskMinionRepository(db), redis, TaskRepository(db))
-        self.policy_minions = PolicyMinionService(
-            PolicyMinionRepository(db), redis, PolicyRepository(db), CollectionRepository(db)
+        self.policy_minion_service = get_policy_minion_service(
+            get_policy_minion_repository(db), redis, get_policy_repository(db), collection_service
         )
 
-        self.job_return_service = JobReturnService(repo=JobReturnRepository(database=db, rdb=redis), rdb=redis)
-        self.job_service = JobService(
+        self.job_return_service = get_job_return_service(rdb=redis, repo=get_job_return_repository(db, redis))
+        self.job_service = get_job_service(
             rdb=redis,
-            job_repository=JobRepository(db),
+            job_repository=get_job_repository(db),
             job_return_service=self.job_return_service,
             task_template_service=task_template_service,
-            master_service=get_master_service(repo=MasterRepository(db)),
+            master_service=get_master_service(get_master_repository(db)),
         )
 
     async def timeout_job_return(self, job_return: JobReturnForJobWatcherSchema) -> None:
@@ -65,9 +67,11 @@ class JobsWatcher:
         logger.debug(f'Job: #{job_return.jid} for minion {job_return.minion_id} is timeout')
 
         if job_return.source and job_return.source.type in ('task', 'policy') and job_return.source.id:
-            minions = self.task_minions if job_return.source.type == 'task' else self.policy_minions
+            minion_service = (
+                self.task_minion_service if job_return.source.type == 'task' else self.policy_minion_service
+            )
             try:
-                await minions.apply_job_result(
+                await minion_service.apply_job_result(
                     PyObjectId(job_return.source.id),
                     job_return.salt_master,
                     job_return.minion_id,

@@ -1,125 +1,77 @@
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import NamedTuple
 
-from saltbox_core.minion_collections.schemas.collection import CollectionOrderOnlySchema
-from saltbox_core.tasks.schemas.policy.minion import PolicyMinionStatusCode
-from saltbox_core.tasks.schemas.policy.policy import PolicyRequirement, PolicyRequirementResultType
+from saltbox_core.tasks.exceptions import PolicyTreeCycleError
+from saltbox_core.tasks.schemas.policy.minion import PolicyForMinionSchema, PolicyMinionStatusCode
+from saltbox_core.tasks.schemas.policy.policy import PolicyCondition, PolicyForCollectionSchema
 from saltbox_core.tasks.schemas.policy.status import PolicyStatusCode
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
+from saltbox_sdk.utilities.tree import iter_bfs
 
 
-class PolicyOrderingItem(NamedTuple):
-    id: PyObjectId
-    weight: int
-    requirements: list[PolicyRequirement]
+class PolicyTree:
+    def __init__(self, items: Iterable[PolicyForMinionSchema | PolicyForCollectionSchema]) -> None:
+        by_id = {item.id: item for item in items}
+        self._size = len(by_id)
+        self._children: dict[PyObjectId | None, list[PyObjectId]] = defaultdict(list)
+        for item in sorted(by_id.values(), key=lambda policy: (policy.weight, policy.created, policy.id)):
+            # A missing parent affects execution, but must not hide the child from the minion view.
+            parent_id = item.parent_id if item.parent_id in by_id else None
+            self._children[parent_id].append(item.id)
 
-
-def order_ids_by_requirements(items: list[PolicyOrderingItem]) -> list[PyObjectId]:
-    by_id = {item.id: item for item in items}
-    dependents: dict[PyObjectId, list[PyObjectId]] = defaultdict(list)
-    in_degree: dict[PyObjectId, int] = dict.fromkeys(by_id, 0)
-
-    for item in items:
-        for requirement in item.requirements:
-            if requirement.task_id not in by_id:
-                continue
-
-            dependents[requirement.task_id].append(item.id)
-            in_degree[item.id] += 1
-
-    ready = sorted(
-        (item_id for item_id, degree in in_degree.items() if degree == 0),
-        key=lambda item_id: by_id[item_id].weight,
-    )
-    ordered: list[PyObjectId] = []
-
-    while ready:
-        current_id = ready.pop(0)
-        ordered.append(current_id)
-
-        newly_ready = []
-        for dependent_id in dependents.get(current_id, []):
-            in_degree[dependent_id] -= 1
-            if in_degree[dependent_id] == 0:
-                newly_ready.append(dependent_id)
-
-        ready.extend(newly_ready)
-        ready.sort(key=lambda item_id: by_id[item_id].weight)
-
-    if len(ordered) != len(items):
-        ordered_ids = set(ordered)
-        leftovers = [item_id for item_id in by_id if item_id not in ordered_ids]
-        ordered.extend(sorted(leftovers, key=lambda item_id: by_id[item_id].weight))
-
-    return ordered
-
-
-def collection_order_path(
-    collection_id: PyObjectId, collections_by_id: dict[PyObjectId, CollectionOrderOnlySchema]
-) -> tuple[int, ...]:
-    path: list[int] = []
-    current_id: PyObjectId | None = collection_id
-    seen: set[PyObjectId] = set()
-
-    while current_id is not None and current_id not in seen:
-        seen.add(current_id)
-        collection = collections_by_id.get(current_id)
-        if collection is None:
-            break
-
-        path.append(collection.order)
-        current_id = collection.parent_id
-
-    return tuple(reversed(path))
-
-
-QUEUE_RESOLVED_STATUSES = (
-    PolicyMinionStatusCode.success,
-    PolicyMinionStatusCode.failed,
-    PolicyMinionStatusCode.unreachable,
-)
-
-
-def is_active_predecessor(task_status: PolicyStatusCode | None, minion_status: PolicyMinionStatusCode) -> bool:
-    if task_status not in PolicyStatusCode.get_active_codes():
-        return False
-
-    if task_status == PolicyStatusCode.stopping:
-        return minion_status == PolicyMinionStatusCode.in_work
-
-    return True
+    def get_ordered_ids(self) -> list[PyObjectId]:
+        ordered = list(iter_bfs(self._children[None], self._children.__getitem__))
+        if len(ordered) != self._size:
+            raise PolicyTreeCycleError
+        return ordered
 
 
 class PolicyExecutionInfo(NamedTuple):
     task_id: PyObjectId
     status: PolicyMinionStatusCode
-    requirements: list[PolicyRequirement]
+    parent_id: PyObjectId | None
+    condition: PolicyCondition | None
+
+    def is_active_predecessor(self, task_status: PolicyStatusCode | None) -> bool:
+        if task_status == PolicyStatusCode.stopping:
+            return self.status == PolicyMinionStatusCode.in_work
+        return task_status in PolicyStatusCode.get_active_codes()
 
 
-def resolve_execution_status(
-    task_id: PyObjectId, ordered_policies: list[PolicyExecutionInfo]
-) -> PolicyMinionStatusCode | None:
-    index = next((i for i, policy in enumerate(ordered_policies) if policy.task_id == task_id), None)
+class PolicyExecutionQueue:
+    """Ordered active policies for one minion."""
 
-    if index is None:
-        return None
+    def __init__(self, policies: Iterable[PolicyExecutionInfo]) -> None:
+        self._policies = {policy.task_id: policy for policy in policies}
 
-    predecessors = ordered_policies[:index]
-    if any(predecessor.status not in QUEUE_RESOLVED_STATUSES for predecessor in predecessors):
-        return PolicyMinionStatusCode.blocked
+    def _is_dependency_satisfied(self, policy: PolicyExecutionInfo) -> bool:
+        if policy.parent_id is None:
+            return True
+        parent = self._policies.get(policy.parent_id)
+        if parent is None:
+            return False
+        return parent.status == PolicyMinionStatusCode.success or (
+            parent.status == PolicyMinionStatusCode.failed and policy.condition == PolicyCondition.any
+        )
 
-    statuses_by_task_id = {policy.task_id: policy.status for policy in ordered_policies}
+    def _is_resolved(self, policy: PolicyExecutionInfo) -> bool:
+        if policy.status == PolicyMinionStatusCode.unreachable:
+            # The parent may have restarted before the watcher revisited this child.
+            return not self._is_dependency_satisfied(policy)
+        return policy.status in (PolicyMinionStatusCode.success, PolicyMinionStatusCode.failed)
 
-    for requirement in ordered_policies[index].requirements:
-        actual_status = statuses_by_task_id.get(requirement.task_id)
-        satisfied = {
-            PolicyRequirementResultType.only_success: actual_status == PolicyMinionStatusCode.success,
-            PolicyRequirementResultType.only_failed: actual_status == PolicyMinionStatusCode.failed,
-            PolicyRequirementResultType.any: actual_status
-            in (PolicyMinionStatusCode.success, PolicyMinionStatusCode.failed),
-        }[requirement.result_type]
+    def resolve_status(self, task_id: PyObjectId) -> PolicyMinionStatusCode | None:
+        current = self._policies.get(task_id)
+        if current is None:
+            return None
 
-        if not satisfied:
+        for predecessor in self._policies.values():
+            if predecessor.task_id == task_id:
+                break
+            if not self._is_resolved(predecessor):
+                return PolicyMinionStatusCode.blocked
+
+        if not self._is_dependency_satisfied(current):
             return PolicyMinionStatusCode.unreachable
-
-    return PolicyMinionStatusCode.pending
+        return PolicyMinionStatusCode.pending

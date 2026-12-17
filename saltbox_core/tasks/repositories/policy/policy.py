@@ -1,7 +1,9 @@
-from typing import Annotated
+from typing import Annotated, ClassVar
 
 from fastapi import Depends
+from pymongo import ASCENDING
 from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.operations import _IndexKeyHint
 
 from saltbox_core.pillars.schemas import PillarTgtType
 from saltbox_core.tasks.repositories.base.base_task import BaseTaskRepository
@@ -17,6 +19,10 @@ class PolicyRepository(BaseTaskRepository[PolicyModel]):
 
     class Meta(BaseTaskRepository.Meta):
         collection_name = 'policies'
+        collection_index_to_keys: ClassVar[dict[str, _IndexKeyHint]] = {
+            **BaseTaskRepository.Meta.collection_index_to_keys,
+            'collection_parent_asc': [('target_collection_id', ASCENDING), ('parent_id', ASCENDING)],
+        }
         pillar_tgt_type = PillarTgtType.POLICY
         status_repository = PolicyStatusRepository
         minion_repository = PolicyMinionRepository

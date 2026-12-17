@@ -15,7 +15,6 @@ class BaseTaskStatusCode(AdvancedStrEnum):
     running = EnumItem()
     stopping = EnumItem()
     stopped = EnumItem()
-    finished = EnumItem()
 
     @classmethod
     def get_active_codes(cls) -> tuple[Self, ...]:

@@ -32,6 +32,18 @@ def test_entity_contracts(openapi, prefix, path_id, is_policy):
     assert set(item['properties']) == set(item['required']) == {f'{entity}_id', 'status'}
     status_codes = resolve(item['properties']['status'])['enum']
     assert ('wait_minions' in status_codes) == is_policy
+    assert ('finished' in status_codes) != is_policy
+    for suffix in ('', '/targeting/masters'):
+        request = resolve(paths[prefix + suffix]['post']['requestBody']['content']['application/json']['schema'])
+        if suffix:
+            assert request['title'] == f'{entity.capitalize()}TargetingMastersRequestSchema'
+        assert 'targeting' in request['required']
+        target = resolve(request['properties']['targeting'])
+        assert ('query' in target['properties']) != is_policy
+        assert ('minions' in target['properties']) != is_policy
+        assert 'collection_slug' in target['properties']
+    model = resolve(paths[f'{prefix}/{path_id}']['get']['responses']['200']['content']['application/json']['schema'])
+    assert ('target_query' in model['properties']) != is_policy
 
     returns = paths[f'{prefix}/{path_id}/jobs/returns']['get']
     assert {p['name']: p['required'] for p in returns['parameters'] if p['in'] == 'query'} == {
@@ -41,7 +53,7 @@ def test_entity_contracts(openapi, prefix, path_id, is_policy):
     for operation in (paths[prefix]['post'], paths[f'{prefix}/{path_id}']['patch']):
         schema = resolve(operation['requestBody']['content']['application/json']['schema'])
         assert 'task_type' not in schema['properties']
-        for field in ('requirements', 'weight'):
+        for field in ('parent_id', 'condition', 'weight'):
             assert (field in schema['properties']) == is_policy
 
     for suffix, field, codes in [
@@ -96,3 +108,38 @@ def test_core_registers_task_and_policy_routes(openapi):
         }
 
     assert gateway_operations(app.openapi()) == gateway_operations(openapi)
+
+
+@pytest.mark.parametrize(
+    ('method', 'url', 'data'),
+    [
+        ('POST', '/policies', {'fun': 'test.ping', 'targeting': {'collection_slug': 'root'}, 'requirements': []}),
+        ('POST', '/policies', {'fun': 'test.ping', 'targeting': {'collection_slug': 'root', 'query': {}}}),
+        ('POST', '/tasks', {'fun': 'test.ping', 'collection_slug': 'root'}),
+        ('POST', '/policies/targeting/masters', {'targeting': {'collection_slug': 'root', 'minions': []}}),
+        ('PATCH', '/policies/0123456789abcdef01234567', {'requirements': []}),
+        ('PATCH', '/policies/0123456789abcdef01234567', {'condition': None}),
+        ('PATCH', '/policies/0123456789abcdef01234567', {'target_query': {}}),
+    ],
+)
+def test_invalid_targeting_cannot_create_or_change_policy(method, url, data, mocker):
+    from fastapi.testclient import TestClient
+
+    from saltbox_core.tasks.services.policy.policy import get_policy_service
+    from saltbox_core.tasks.services.task.task import get_task_service
+    from saltbox_sdk.db.schemas_base import SYSTEM_SHORT_USER
+    from saltbox_sdk.fastapi_utils.dependencies import get_current_user
+
+    service = mocker.AsyncMock()
+    app = FastAPI()
+    app.include_router(task_router)
+    app.include_router(policy_router)
+    app.dependency_overrides[get_policy_service] = lambda: service
+    app.dependency_overrides[get_task_service] = lambda: service
+    app.dependency_overrides[get_current_user] = lambda: SYSTEM_SHORT_USER
+    with TestClient(app) as client:
+        result = client.request(method, url, json=data)
+    assert result.status_code == 422
+    service.create.assert_not_called()
+    service.update.assert_not_called()
+    service.get_targeting_masters.assert_not_called()

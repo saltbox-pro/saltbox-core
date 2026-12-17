@@ -83,7 +83,7 @@ class BaseTaskRepository[TaskModelT: BaseTaskModel](BaseMongoRepository[TaskMode
                             local_field='_id',
                             foreign_field='obj_id',
                             as_field='status',
-                            pipeline=[{'$sort': {'created': -1}}, {'$limit': 1}],
+                            pipeline=[{'$sort': {'created': -1, '_id': -1}}, {'$limit': 1}],
                         ),
                         UnwindAggregationStage(path='$status', preserve_null_and_empty_arrays=True),
                     ],
@@ -117,7 +117,7 @@ class BaseTaskRepository[TaskModelT: BaseTaskModel](BaseMongoRepository[TaskMode
                                         'data.reason': TaskRunReason.started,
                                     }
                                 },
-                                {'$sort': {'created': -1}},
+                                {'$sort': {'created': -1, '_id': -1}},
                                 {'$limit': 1},
                             ],
                         ),

@@ -23,78 +23,78 @@ class _NotifyServicesStoreSingleton:
 
     @classmethod
     def __get_services(cls) -> dict[str, MongoBaseWithNotifyService]:
-        from saltbox_core.jobs.repositories.job_repository import JobRepository
-        from saltbox_core.jobs.repositories.job_return_repository import JobReturnRepository
-        from saltbox_core.jobs.services.job_return_service import JobReturnService
-        from saltbox_core.jobs.services.job_services import JobService
-        from saltbox_core.masters.repositories.master_repository import MasterRepository
+        from saltbox_core.jobs.repositories.job_repository import get_job_repository
+        from saltbox_core.jobs.repositories.job_return_repository import get_job_return_repository
+        from saltbox_core.jobs.services.job_return_service import get_job_return_service
+        from saltbox_core.jobs.services.job_services import get_job_service
+        from saltbox_core.masters.repositories.master_repository import get_master_repository
         from saltbox_core.masters.services.master_service import get_master_service
-        from saltbox_core.minion_collections.repositories.collection import CollectionRepository
-        from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
-        from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
-        from saltbox_core.minion_collections.repositories.minion import MinionRepository
-        from saltbox_core.minion_collections.services.collection import CollectionService
+        from saltbox_core.minion_collections.repositories.collection import get_collection_repository
+        from saltbox_core.minion_collections.repositories.extra_data import get_extra_data_repository
+        from saltbox_core.minion_collections.repositories.extra_data_category import get_extra_data_category_repository
+        from saltbox_core.minion_collections.repositories.minion import get_minion_repository
+        from saltbox_core.minion_collections.services.collection import get_collection_service
         from saltbox_core.minion_collections.services.minion import get_minion_service
-        from saltbox_core.task_templates.repositories.template import TaskTemplateRepository
-        from saltbox_core.task_templates.services.template import TaskTemplateService
-        from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
-        from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
-        from saltbox_core.tasks.repositories.policy.status import PolicyStatusRepository
-        from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
-        from saltbox_core.tasks.repositories.task.status import TaskStatusRepository
-        from saltbox_core.tasks.repositories.task.task import TaskRepository
-        from saltbox_core.tasks.services.policy.minion import PolicyMinionService
-        from saltbox_core.tasks.services.policy.policy import PolicyService
-        from saltbox_core.tasks.services.policy.status import PolicyStatusService
-        from saltbox_core.tasks.services.task.minion import TaskMinionService
-        from saltbox_core.tasks.services.task.status import TaskStatusService
-        from saltbox_core.tasks.services.task.task import TaskService
+        from saltbox_core.task_templates.repositories.template import get_task_template_repository
+        from saltbox_core.task_templates.services.template import get_task_tpl_service
+        from saltbox_core.tasks.repositories.policy.minion import get_policy_minion_repository
+        from saltbox_core.tasks.repositories.policy.policy import get_policy_repository
+        from saltbox_core.tasks.repositories.policy.status import get_policy_status_repository
+        from saltbox_core.tasks.repositories.task.minion import get_task_minion_repository
+        from saltbox_core.tasks.repositories.task.status import get_task_status_repository
+        from saltbox_core.tasks.repositories.task.task import get_task_repository
+        from saltbox_core.tasks.services.policy.minion import get_policy_minion_service
+        from saltbox_core.tasks.services.policy.policy import get_policy_service
+        from saltbox_core.tasks.services.policy.status import get_policy_status_service
+        from saltbox_core.tasks.services.task.minion import get_task_minion_service
+        from saltbox_core.tasks.services.task.status import get_task_status_service
+        from saltbox_core.tasks.services.task.task import get_task_service
         from saltbox_sdk.db.mongo.config import get_mongo_db
         from saltbox_sdk.db.redis.config import get_redis_now
 
         rdb = get_redis_now()
         mongo_db = get_mongo_db()
 
-        master_repository = MasterRepository(database=mongo_db)
+        master_repository = get_master_repository(db=mongo_db)
         master_service = get_master_service(repo=master_repository)
-        job_return_repository = JobReturnRepository(database=mongo_db, rdb=rdb)
-        job_return_service = JobReturnService(repo=job_return_repository, rdb=rdb)
-        job_repository = JobRepository(database=mongo_db)
+        job_return_repository = get_job_return_repository(db=mongo_db, rdb=rdb)
+        job_return_service = get_job_return_service(repo=job_return_repository, rdb=rdb)
+        job_repository = get_job_repository(db=mongo_db)
 
-        collection_repository = CollectionRepository(database=mongo_db)
-        collection_service = CollectionService(repo=collection_repository)
-        extra_data_category_repository = ExtraDataCategoryRepository(database=mongo_db)
-        extra_data_repository = ExtraDataRepository(
-            database=mongo_db, extra_data_category_repository=extra_data_category_repository
+        collection_repository = get_collection_repository(db=mongo_db)
+        collection_service = get_collection_service(collection_repository=collection_repository, rdb=rdb)
+        extra_data_category_repository = get_extra_data_category_repository(db=mongo_db)
+        extra_data_repository = get_extra_data_repository(
+            db=mongo_db, extra_data_category_repository=extra_data_category_repository
         )
-        minion_repository = MinionRepository(
-            database=mongo_db,
+        minion_repository = get_minion_repository(
+            db=mongo_db,
             extra_data_repository=extra_data_repository,
             collection_repository=collection_repository,
         )
         minion_service = get_minion_service(repo=minion_repository)
 
-        task_status_repository = TaskStatusRepository(database=mongo_db)
-        task_status_service = TaskStatusService(repo=task_status_repository)
-        task_template_repository = TaskTemplateRepository(database=mongo_db)
+        task_status_repository = get_task_status_repository(db=mongo_db)
+        task_status_service = get_task_status_service(repo=task_status_repository)
+        task_template_repository = get_task_template_repository(db=mongo_db)
         pillar_repository = get_pillar_repository(db=mongo_db)
-        task_template_service = TaskTemplateService(repo=task_template_repository, pillar_repo=pillar_repository)
-        task_minion_repository = TaskMinionRepository(database=mongo_db)
-        task_repository = TaskRepository(database=mongo_db)
-        task_minion_service = TaskMinionService(task_minion_repository, rdb, task_repository)
-        policy_repository = PolicyRepository(database=mongo_db)
-        policy_minion_service = PolicyMinionService(
-            PolicyMinionRepository(mongo_db), rdb, policy_repository, collection_repository
+        task_template_service = get_task_tpl_service(repo=task_template_repository, pillar_repo=pillar_repository)
+        task_minion_repository = get_task_minion_repository(db=mongo_db)
+        task_repository = get_task_repository(db=mongo_db)
+        task_minion_service = get_task_minion_service(task_minion_repository, rdb, task_repository)
+        policy_repository = get_policy_repository(db=mongo_db)
+        policy_minion_service = get_policy_minion_service(
+            get_policy_minion_repository(mongo_db), rdb, policy_repository, collection_service
         )
-        job_service = JobService(
+        job_service = get_job_service(
             rdb=rdb,
             job_repository=job_repository,
             task_template_service=task_template_service,
             job_return_service=job_return_service,
             master_service=master_service,
         )
-        task_service = TaskService(
-            repo=task_repository,
+        task_service = get_task_service(
+            task_repository=task_repository,
             rdb=rdb,
             task_status_service=task_status_service,
             task_template_service=task_template_service,
@@ -104,10 +104,10 @@ class _NotifyServicesStoreSingleton:
             job_service=job_service,
         )
 
-        policy_service = PolicyService(
-            repo=policy_repository,
+        policy_service = get_policy_service(
+            policy_repository=policy_repository,
             rdb=rdb,
-            task_status_service=PolicyStatusService(PolicyStatusRepository(mongo_db)),
+            task_status_service=get_policy_status_service(get_policy_status_repository(mongo_db)),
             task_template_service=task_template_service,
             task_minion_service=policy_minion_service,
             collections_service=collection_service,

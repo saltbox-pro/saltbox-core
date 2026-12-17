@@ -39,12 +39,12 @@ async def _displayed_order(repo, *, parent_id) -> list:
 
 
 @pytest.mark.asyncio
-async def test_move_does_not_reorder_untouched_siblings(mocked_db):
+async def test_move_does_not_reorder_untouched_siblings(mocked_db, mocker):
     """Regression test: moving one collection must not change the relative order of its
     untouched siblings, even when they all share `order == 0` (e.g. right after creation).
     """
     repo = CollectionRepository(mocked_db)
-    service = CollectionService(repo)
+    service = CollectionService(repo, mocker.Mock())
 
     root_id = await repo.create(CollectionCreateSchema(title='Root', slug='root', query={}, owner_id='user1'))
 
