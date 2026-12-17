@@ -1,11 +1,11 @@
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Body, Depends, Query, Request
 
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationChange,
     ConfigurationRevisionInfo,
-    ConfigurationUpdate,
+    ConfigurationUpdateRequestSchema,
     MasterConfigurationView,
 )
 from saltbox_core.masters.schemas.master_schemas import MastersActions
@@ -19,6 +19,8 @@ from saltbox_sdk.fastapi_utils.dependencies import get_current_user
 router = APIRouter(prefix='/{master_id}/configuration')
 read_access = GatewayEndpointConfig(policy='core.masters.base', action=MastersActions.READ).model_dump(by_alias=True)
 Service = Annotated[MasterService, Depends(get_master_service)]
+# Keep the published OpenAPI component name used by the generated client.
+type ConfigurationUpdate = ConfigurationUpdateRequestSchema
 
 
 def is_admin(request: Request) -> bool:
@@ -50,7 +52,7 @@ async def refresh_configuration(master_id: str, service: Service, request: Reque
 )
 async def update_configuration(
     master_id: str,
-    body: ConfigurationUpdate,
+    body: Annotated[ConfigurationUpdate, Body()],
     service: Service,
     request: Request,
     user: Annotated[UserShort, Depends(get_current_user)],

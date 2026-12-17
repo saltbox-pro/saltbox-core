@@ -86,9 +86,9 @@ class ConfigurationPatch(BaseModel):
     value: ConfigurationScalar
 
 
-class ConfigurationUpdate(BaseModel):
+class ConfigurationUpdateRequestSchema(BaseModel):
     edit_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
-    model_config = ConfigDict(extra='forbid')
+    model_config = ConfigDict(extra='forbid', title='ConfigurationUpdate')
     revision: int = Field(ge=1)
     operation_id: UUID
     action: Literal['save', 'save_apply', 'apply']

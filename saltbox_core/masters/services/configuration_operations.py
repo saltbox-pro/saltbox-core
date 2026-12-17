@@ -30,7 +30,7 @@ from saltbox_core.masters.exceptions import (
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationAttempt,
     ConfigurationError,
-    ConfigurationUpdate,
+    ConfigurationUpdateRequestSchema,
     MasterConfigurationModel,
     MasterConfigurationProjection,
     MasterConfigurationView,
@@ -75,7 +75,7 @@ def validate_custom(view: MasterConfigurationView, name: str, value: Any, exists
 
 
 def validate_edits(
-    view: MasterConfigurationView, body: ConfigurationUpdate, changes: dict[str, dict[str, Any]]
+    view: MasterConfigurationView, body: ConfigurationUpdateRequestSchema, changes: dict[str, dict[str, Any]]
 ) -> None:
     rows = {(row.section, row.name): row for row in view.parameters}
     for change in body.changes:
@@ -111,7 +111,7 @@ def validate_edits(
     }
 
 
-def build_changes(view: MasterConfigurationView, body: ConfigurationUpdate) -> ConfigurationValues:
+def build_changes(view: MasterConfigurationView, body: ConfigurationUpdateRequestSchema) -> ConfigurationValues:
     changes: dict[str, dict[str, Any]] = {'salt': {}, 'bridge': {}, 'custom': {}}
     if body.action in {'save', 'save_apply'}:
         validate_edits(view, body, changes)
@@ -173,7 +173,7 @@ class ConfigurationOperations:
         self.service = service
 
     async def submit(
-        self, master_id: str, body: ConfigurationUpdate, actor: str, actor_name: str | None = None
+        self, master_id: str, body: ConfigurationUpdateRequestSchema, actor: str, actor_name: str | None = None
     ) -> MasterConfigurationView:
         master = await self.service.get_accepted_by_master_id(master_id)
         uid = str(body.operation_id)
