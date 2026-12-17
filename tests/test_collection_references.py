@@ -17,8 +17,8 @@ def _in(*slugs):
 
 
 @pytest.fixture
-def service(mocked_db):
-    return CollectionService(CollectionRepository(mocked_db))
+def service(mocked_db, mocker):
+    return CollectionService(CollectionRepository(mocked_db), mocker.Mock())
 
 
 @pytest.fixture

@@ -10,7 +10,7 @@ def service(mocked_db, mocker):
     repo = CollectionRepository(mocked_db)
     mocker.patch.object(repo, 'aggregate', mocker.AsyncMock(return_value=[]))
 
-    return CollectionService(repo)
+    return CollectionService(repo, mocker.Mock())
 
 
 PROJECT_AND_SORT = [

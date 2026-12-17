@@ -16,7 +16,6 @@ from saltbox_sdk.utilities.helpers import utc_now
 @pytest.mark.asyncio
 async def test_membership_intervals_and_noop(mocked_db: Any) -> None:
     repo = CollectionMembershipRepository(mocked_db)
-    repo.collection.with_options = Mock(return_value=repo.collection)
     service = CollectionMembershipService(repo, Mock(), Mock(), Mock(save=AsyncMock()))
     collection_id, minion_id = PyObjectId(), PyObjectId()
     renew = AsyncMock(return_value=True)

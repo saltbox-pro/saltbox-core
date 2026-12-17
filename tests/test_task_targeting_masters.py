@@ -7,7 +7,8 @@ from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRep
 from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
 from saltbox_core.minion_collections.repositories.minion import MinionRepository
 from saltbox_core.minion_collections.services.minion import MinionService
-from saltbox_core.tasks.schemas.base.base_task import TaskTargetingMastersBody, TaskTargetingMasterSchema
+from saltbox_core.tasks.schemas.base.base_task import TaskTargetingMasterSchema
+from saltbox_core.tasks.schemas.task.task import TaskTargetingMastersBody
 from saltbox_core.tasks.services.task.task import TaskService
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.exceptions import ObjectNotFoundException, SaltBoxValidationException
@@ -119,9 +120,11 @@ async def test_targeting_query_combines_collection_query_and_minions(task_servic
     task_service.collections_service.get_by_slug.return_value = mocker.Mock(full_query={'grains.os': 'Linux'})
     body = TaskTargetingMastersBody.model_validate(
         {
-            'collection_slug': 'linux',
-            'query': {'minion_id': 'a'},
-            'minions': [{'minion_id': 'a', 'salt_master': 'm1'}],
+            'targeting': {
+                'collection_slug': 'linux',
+                'query': {'minion_id': 'a'},
+                'minions': [{'minion_id': 'a', 'salt_master': 'm1'}],
+            },
         }
     )
 
@@ -146,7 +149,7 @@ async def test_rows_without_known_master_are_kept(task_service, mocker):
         {'master_id': None, 'minions_count': 1},
     ]
 
-    rows = await task_service.get_targeting_masters(TaskTargetingMastersBody(collection_slug='root'))
+    rows = await task_service.get_targeting_masters(TaskTargetingMastersBody(targeting={'collection_slug': 'root'}))
 
     assert task_service.minion_service.repo.aggregate.await_args.args[0][0] == {'$match': {}}
     assert rows == [
@@ -161,7 +164,7 @@ async def test_unknown_template_is_validation_error(task_service):
 
     with pytest.raises(SaltBoxValidationException, match='Task template not found'):
         await task_service.get_targeting_masters(
-            TaskTargetingMastersBody(collection_slug='root', task_template_id=PyObjectId())
+            TaskTargetingMastersBody(targeting={'collection_slug': 'root'}, task_template_id=PyObjectId())
         )
 
 
@@ -170,7 +173,7 @@ async def test_unknown_collection_is_validation_error(task_service):
     task_service.collections_service.get_by_slug.side_effect = ObjectNotFoundException('not found')
 
     with pytest.raises(SaltBoxValidationException, match='Collection not found'):
-        await task_service.get_targeting_masters(TaskTargetingMastersBody(collection_slug='missing'))
+        await task_service.get_targeting_masters(TaskTargetingMastersBody(targeting={'collection_slug': 'missing'}))
 
 
 @pytest.mark.asyncio
@@ -178,7 +181,7 @@ async def test_collection_by_id(task_service, mocker):
     collection_id = PyObjectId()
     task_service.collections_service.get.return_value = mocker.Mock(full_query={'grains.os': 'Linux'})
 
-    await task_service.get_targeting_masters(TaskTargetingMastersBody(collection_id=collection_id))
+    await task_service.get_targeting_masters(TaskTargetingMastersBody(targeting={'collection_id': collection_id}))
 
     task_service.collections_service.get.assert_awaited_once_with(query=collection_id)
     assert task_service.minion_service.repo.aggregate.await_args.args[0][0] == {
@@ -188,4 +191,4 @@ async def test_collection_by_id(task_service, mocker):
 
 def test_body_requires_collection():
     with pytest.raises(SaltBoxValidationException):
-        TaskTargetingMastersBody()
+        TaskTargetingMastersBody(targeting={})

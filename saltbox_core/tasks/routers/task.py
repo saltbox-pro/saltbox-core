@@ -12,7 +12,6 @@ from saltbox_core.tasks.schemas.base.base_task import (
     RestartFailedBody,
     TaskListBody,
     TasksActions,
-    TaskTargetingMastersBody,
     TaskTargetingMasterSchema,
 )
 from saltbox_core.tasks.schemas.base.minion import TaskMinionExportBody, TaskMinionListBody, TaskMinionTgtOnlySchema
@@ -27,6 +26,7 @@ from saltbox_core.tasks.schemas.task.task import (
     TaskListResponseSchema,
     TaskModel,
     TaskSafeUpdateSchema,
+    TaskTargetingMastersBody,
 )
 from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
 from saltbox_core.tasks.services.task.status import TaskStatusService, get_task_status_service

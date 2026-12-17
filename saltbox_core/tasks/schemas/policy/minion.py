@@ -41,6 +41,7 @@ class PolicyMinionForRequirementsCheckSchema(BaseMinionStatusFields[PolicyMinion
 
 
 class PolicyForMinionSchema(PolicyOrderingFieldsMixin, IDMixin):
+    created: TimezoneAwareDatetime
     description: str = Field(title='Description', default='')
 
 

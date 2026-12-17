@@ -88,7 +88,9 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     job_return_service: JobReturnService = get_job_return_service(rdb=redis_db, repo=job_return_repository)
     job_repository: JobRepository = get_job_repository(db=mongo_db)
 
-    collection_service: CollectionService = get_collection_service(repo=collection_repository)
+    collection_service: CollectionService = get_collection_service(
+        collection_repository=collection_repository, rdb=redis_db
+    )
     pillar_repository: PillarRepository = get_pillar_repository(db=mongo_db)
     pillar_crypto_service: PillarCryptoService = get_pillar_crypto_service()
     pillar_service: PillarService = get_pillar_service(

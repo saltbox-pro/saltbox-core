@@ -1,9 +1,10 @@
-from typing import Annotated
+from typing import Annotated, Any, override
 
 from fastapi import Depends
 from redis.asyncio import Redis
 
 from saltbox_core.jobs.services.job_services import JobService, get_job_service
+from saltbox_core.minion_collections.schemas.collection import CollectionModel
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
 from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
@@ -16,6 +17,7 @@ from saltbox_core.tasks.schemas.task.task import (
     TaskCreateSchema,
     TaskModel,
     TaskShortForUpdateSchema,
+    TaskTargetingSchema,
     TaskUpdateSchema,
 )
 from saltbox_core.tasks.services.base.base_task import BaseTaskService
@@ -25,7 +27,14 @@ from saltbox_sdk.db.redis.config import get_redis
 
 
 class TaskService(
-    BaseTaskService[TaskRepository, TaskModel, TaskCreateInputSchema, TaskUpdateSchema, TaskShortForUpdateSchema]
+    BaseTaskService[
+        TaskRepository,
+        TaskModel,
+        TaskCreateInputSchema,
+        TaskTargetingSchema,
+        TaskUpdateSchema,
+        TaskShortForUpdateSchema,
+    ]
 ):
     repository_class = TaskRepository
     object_channel = 'task'
@@ -39,9 +48,38 @@ class TaskService(
     def status_code_type(self) -> type[TaskStatusCode]:
         return self.repo.status_code_type
 
+    @override
+    def _get_targeting_fields(self, targeting: TaskTargetingSchema) -> dict[str, Any]:
+        return {'target_query': targeting.query}
+
+    @override
+    def _build_targeting_queries(
+        self,
+        target_collection: CollectionModel,
+        targeting: TaskTargetingSchema | None = None,
+    ) -> list[dict[str, Any]]:
+        queries = super()._build_targeting_queries(target_collection, targeting)
+        if targeting is None:
+            return queries
+
+        if targeting.query:
+            queries.append(targeting.query)
+
+        if targeting.minions:
+            queries.append(
+                {
+                    '$or': [
+                        {'minion_id': target_minion.minion_id, 'master': target_minion.salt_master}
+                        for target_minion in targeting.minions
+                    ]
+                }
+            )
+
+        return queries
+
 
 def get_task_service(
-    repo: Annotated[TaskRepository, Depends(get_task_repository)],
+    task_repository: Annotated[TaskRepository, Depends(get_task_repository)],
     rdb: Annotated[Redis, Depends(get_redis)],
     task_status_service: Annotated[TaskStatusService, Depends(get_task_status_service)],
     task_template_service: Annotated[TaskTemplateService, Depends(get_task_tpl_service)],
@@ -52,7 +90,7 @@ def get_task_service(
     pillar_service: Annotated[PillarService | None, Depends(get_pillar_service)] = None,
 ) -> TaskService:
     return TaskService(
-        repo=repo,
+        repo=task_repository,
         rdb=rdb,
         task_status_service=task_status_service,
         task_template_service=task_template_service,

@@ -65,8 +65,8 @@ class CollectionMoveSchema(IDMixin, TreeMixin):
     order: int = Field(title='Order', ge=0, default=0)
 
 
-class CollectionOrderOnlySchema(BaseTreeModel):
-    order: int = Field(title='Order', ge=0, default=0)
+class CollectionOrderNode(BaseTreeModel):
+    children: list['CollectionOrderNode'] = Field(default_factory=list)
 
 
 # REST

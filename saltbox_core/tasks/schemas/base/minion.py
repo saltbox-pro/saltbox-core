@@ -73,6 +73,10 @@ class TaskMinionTgtOnlySchema(IDMixin):
     master: str = Field(title='Master')
 
 
+class TaskMinionForBusyCheckSchema(TaskMinionTgtOnlySchema):
+    status: BaseMinionStatusCode
+
+
 class TaskMinionForTaskStatusUpdateSchema(IDMixin):
     count_runs: int = Field(title='Count runs')
 

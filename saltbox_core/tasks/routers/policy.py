@@ -12,7 +12,6 @@ from saltbox_core.tasks.schemas.base.base_task import (
     RestartFailedBody,
     TaskListBody,
     TasksActions,
-    TaskTargetingMastersBody,
     TaskTargetingMasterSchema,
 )
 from saltbox_core.tasks.schemas.base.minion import TaskMinionExportBody, TaskMinionListBody, TaskMinionTgtOnlySchema
@@ -26,6 +25,7 @@ from saltbox_core.tasks.schemas.policy.policy import (
     PolicyListResponseSchema,
     PolicyModel,
     PolicySafeUpdateSchema,
+    PolicyTargetingMastersBody,
 )
 from saltbox_core.tasks.schemas.policy.status import PolicyStatusModel
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
@@ -115,7 +115,7 @@ async def policy_create(
     ).model_dump(by_alias=True),
 )
 async def policy_targeting_masters(
-    body: Annotated[TaskTargetingMastersBody, Body()],
+    body: Annotated[PolicyTargetingMastersBody, Body()],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> list[TaskTargetingMasterSchema]:
     return await policy_service.get_targeting_masters(body)

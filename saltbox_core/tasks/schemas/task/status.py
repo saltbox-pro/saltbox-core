@@ -3,11 +3,11 @@ from saltbox_core.tasks.schemas.base.status import (
     BaseTaskStatusCreateSchema,
     BaseTaskStatusModel,
 )
+from saltbox_sdk.utilities.advanced_str_enum import EnumItem
 
-# Task status
 
-
-class TaskStatusCode(BaseTaskStatusCode): ...
+class TaskStatusCode(BaseTaskStatusCode):
+    finished = EnumItem()
 
 
 class TaskStatusCreateSchema(BaseTaskStatusCreateSchema[TaskStatusCode]): ...

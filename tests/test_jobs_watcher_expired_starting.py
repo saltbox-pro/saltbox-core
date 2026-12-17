@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 import pytest
 
 from saltbox_core.jobs.jobs_watcher import JobsWatcher
+from saltbox_core.jobs.schemas.job_return_schemas import JobReturnForJobWatcherSchema, JobReturnStatus
 from saltbox_core.jobs.schemas.job_schemas import JobSimpleWithSourceSchema, JobStatus
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 
@@ -19,6 +20,32 @@ def _job(jid, source_type, status=JobStatus.starting):
             'source': {'type': source_type, 'id': 'source-id'},
         }
     )
+
+
+@pytest.mark.parametrize('source_type', ['task', 'policy'])
+async def test_timeout_updates_only_source_minion_service(source_type, mocked_db, mocker):
+    mocker.patch('saltbox_core.jobs.jobs_watcher.get_mongo_db', return_value=mocked_db)
+    watcher = JobsWatcher(mocker.Mock())
+    mocker.patch.object(watcher.job_return_service, 'update')
+    task_result = mocker.patch.object(watcher.task_minion_service, 'apply_job_result')
+    policy_result = mocker.patch.object(watcher.policy_minion_service, 'apply_job_result')
+    source_id = PyObjectId()
+    job_return = JobReturnForJobWatcherSchema.model_validate(
+        {
+            '_id': PyObjectId(),
+            'job_id': PyObjectId(),
+            'jid': '20261103120000000001',
+            'salt_master': 'salt',
+            'minion_id': 'client',
+            'source': {'type': source_type, 'id': str(source_id)},
+        }
+    )
+
+    await watcher.timeout_job_return(job_return)
+
+    expected, other = (task_result, policy_result) if source_type == 'task' else (policy_result, task_result)
+    expected.assert_awaited_once_with(source_id, 'salt', 'client', JobReturnStatus.timeout)
+    other.assert_not_awaited()
 
 
 @pytest.fixture

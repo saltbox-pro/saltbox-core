@@ -45,31 +45,22 @@ async def run_stage() -> None:
     logger.info('Initializing task template sources...')
     db = get_mongo_db()
 
-    tpl_source_repo = get_template_source_repository(db)
-    tpl_repo = get_task_template_repository(db)
-    pillar_repo = get_pillar_repository(db)
-    file_repo = get_sshfs_file_repository(db)
-    collection_repo = get_collection_repository(db)
-    extra_data_category_repo = get_extra_data_category_repository(db)
-    minion_extra_data_repo = get_extra_data_repository(db, extra_data_category_repo)
-    minion_repo = get_minion_repository(db, minion_extra_data_repo, collection_repo)
-    master_repo = get_master_repository(db)
+    template_source_repository = get_template_source_repository(db)
+    template_repository = get_task_template_repository(db)
+    pillar_repository = get_pillar_repository(db)
+    file_repository = get_sshfs_file_repository(db)
+    collection_repository = get_collection_repository(db)
+    extra_data_category_repository = get_extra_data_category_repository(db)
+    minion_extra_data_repository = get_extra_data_repository(db, extra_data_category_repository)
+    minion_repository = get_minion_repository(db, minion_extra_data_repository, collection_repository)
+    master_repository = get_master_repository(db)
 
     sshfs_sync_service = await get_sshfs_sync()
-    template_service = get_task_tpl_service(tpl_repo, pillar_repo)
-    file_service = get_sshfs_file_service(repo=file_repo, sshfs_sync_service=sshfs_sync_service)
-    collections_service = get_collection_service(repo=collection_repo)
-    minion_service = get_minion_service(repo=minion_repo)
-    crypto_service = get_pillar_crypto_service()
-    pillar_service = get_pillar_service(
-        repo=pillar_repo,
-        minion_service=minion_service,
-        collection_service=collections_service,
-        crypto_service=crypto_service,
-    )
-    master_service = get_master_service(repo=master_repo)
+    template_service = get_task_tpl_service(template_repository, pillar_repository)
+    file_service = get_sshfs_file_service(repo=file_repository, sshfs_sync_service=sshfs_sync_service)
+    master_service = get_master_service(repo=master_repository)
     tpl_source_service = get_tpl_source_service(
-        repo=tpl_source_repo, template_service=template_service, file_service=file_service
+        repo=template_source_repository, template_service=template_service, file_service=file_service
     )
 
     is_base_local_exists = await tpl_source_service.exists({'source_type': SourceType.LOCAL_BUNDLE})
@@ -99,6 +90,16 @@ async def run_stage() -> None:
         return
 
     async with get_redis_now() as rdb:
+        collections_service = get_collection_service(collection_repository=collection_repository, rdb=rdb)
+        minion_service = get_minion_service(repo=minion_repository)
+        crypto_service = get_pillar_crypto_service()
+        pillar_service = get_pillar_service(
+            repo=pillar_repository,
+            minion_service=minion_service,
+            collection_service=collections_service,
+            crypto_service=crypto_service,
+        )
+
         job_return_service = get_job_return_service(rdb=rdb, repo=get_job_return_repository(db=db, rdb=rdb))
         job_service = get_job_service(
             rdb=rdb,
@@ -107,12 +108,12 @@ async def run_stage() -> None:
             job_return_service=job_return_service,
             master_service=master_service,
         )
-        task_repo = get_task_repository(db)
+        task_repository = get_task_repository(db)
         task_minion_service = get_task_minion_service(
-            repo=get_task_minion_repository(db), rdb=rdb, object_repository=task_repo
+            repo=get_task_minion_repository(db), rdb=rdb, object_repository=task_repository
         )
         task_service = get_task_service(
-            repo=task_repo,
+            task_repository=task_repository,
             rdb=rdb,
             task_status_service=get_task_status_service(get_task_status_repository(db)),
             task_template_service=template_service,
@@ -122,15 +123,15 @@ async def run_stage() -> None:
             job_service=job_service,
             pillar_service=pillar_service,
         )
-        policy_repo = get_policy_repository(db)
+        policy_repository = get_policy_repository(db)
         policy_minion_service = get_policy_minion_service(
-            repo=get_policy_minion_repository(db),
+            policy_minion_repository=get_policy_minion_repository(db),
             rdb=rdb,
-            object_repository=policy_repo,
-            collection_repository=collection_repo,
+            object_repository=policy_repository,
+            collection_service=collections_service,
         )
         policy_service = get_policy_service(
-            repo=policy_repo,
+            policy_repository=policy_repository,
             rdb=rdb,
             task_status_service=get_policy_status_service(get_policy_status_repository(db)),
             task_template_service=template_service,

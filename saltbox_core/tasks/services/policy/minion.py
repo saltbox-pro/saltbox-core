@@ -4,13 +4,8 @@ from typing import Annotated
 from fastapi import Depends
 from redis.asyncio import Redis
 
-from saltbox_core.minion_collections.repositories.collection import CollectionRepository, get_collection_repository
-from saltbox_core.minion_collections.schemas.collection import CollectionOrderOnlySchema
-from saltbox_core.tasks.policy_ordering import (
-    PolicyOrderingItem,
-    collection_order_path,
-    order_ids_by_requirements,
-)
+from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
+from saltbox_core.tasks.policy_ordering import PolicyTree
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository, get_policy_minion_repository
 from saltbox_core.tasks.repositories.policy.policy import PolicyRepository, get_policy_repository
 from saltbox_core.tasks.schemas.policy.minion import (
@@ -39,23 +34,22 @@ class PolicyMinionService(
 
     def __init__(
         self,
-        repo: PolicyMinionRepository,
+        policy_minion_repository: PolicyMinionRepository,
         rdb: Redis,
         object_repository: PolicyRepository,
-        collection_repository: CollectionRepository,
+        collection_service: CollectionService,
     ):
-        super().__init__(repo, rdb, object_repository)
-        self.collection_repository = collection_repository
+        super().__init__(policy_minion_repository, rdb, object_repository)
+        self.collection_service = collection_service
 
-    async def get_collections_order_map(self) -> dict[PyObjectId, CollectionOrderOnlySchema]:
-        collections = await self.collection_repository.get_list(query=None, projection_model=CollectionOrderOnlySchema)
-        return {collection.id: collection for collection in collections}
+    async def get_collections_order_map(self) -> dict[PyObjectId, int]:
+        return await self.collection_service.get_execution_order()
 
     async def get_policies_for_minion(
         self,
         minion_inner_id: PyObjectId,
         *,
-        collections_by_id: dict[PyObjectId, CollectionOrderOnlySchema] | None = None,
+        collections_by_id: dict[PyObjectId, int] | None = None,
     ) -> list[PolicyMinionForPolicySchema]:
         policies = await self.get_list(
             query={'minion_inner_id': minion_inner_id},
@@ -72,33 +66,29 @@ class PolicyMinionService(
         for policy in policies:
             groups[policy.target_collection.id].append(policy)
 
-        ordered_collection_ids = sorted(
-            groups.keys(), key=lambda collection_id: collection_order_path(collection_id, collections_by_id)
-        )
+        if not groups.keys() <= collections_by_id.keys():
+            collections_by_id = await self.collection_service.get_execution_order(use_cache=False)
+        ordered_collection_ids = sorted(groups, key=collections_by_id.__getitem__)
 
         result: list[PolicyMinionForPolicySchema] = []
         for collection_id in ordered_collection_ids:
-            result.extend(self.__order_group_by_requirements(groups[collection_id]))
+            result.extend(self.__order_group(groups[collection_id]))
 
         return result
 
     @staticmethod
-    def __order_group_by_requirements(
+    def __order_group(
         policies: list[PolicyMinionForPolicySchema],
     ) -> list[PolicyMinionForPolicySchema]:
         by_task_id = {policy.task.id: policy for policy in policies}
-        ordering_items = [
-            PolicyOrderingItem(id=policy.task.id, weight=policy.task.weight, requirements=policy.task.requirements)
-            for policy in policies
-        ]
-
-        return [by_task_id[task_id] for task_id in order_ids_by_requirements(ordering_items)]
+        tree = PolicyTree(policy.task for policy in policies)
+        return [by_task_id[task_id] for task_id in tree.get_ordered_ids()]
 
     async def get_policy_groups_for_minion(
         self,
         minion_inner_id: PyObjectId,
         *,
-        collections_by_id: dict[PyObjectId, CollectionOrderOnlySchema] | None = None,
+        collections_by_id: dict[PyObjectId, int] | None = None,
     ) -> list[MinionPolicyGroupSchema]:
         policies = await self.get_policies_for_minion(
             minion_inner_id=minion_inner_id, collections_by_id=collections_by_id
@@ -115,9 +105,9 @@ class PolicyMinionService(
 
 
 def get_policy_minion_service(
-    repo: Annotated[PolicyMinionRepository, Depends(get_policy_minion_repository)],
+    policy_minion_repository: Annotated[PolicyMinionRepository, Depends(get_policy_minion_repository)],
     rdb: Annotated[Redis, Depends(get_redis)],
     object_repository: Annotated[PolicyRepository, Depends(get_policy_repository)],
-    collection_repository: Annotated[CollectionRepository, Depends(get_collection_repository)],
+    collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> PolicyMinionService:
-    return PolicyMinionService(repo, rdb, object_repository, collection_repository)
+    return PolicyMinionService(policy_minion_repository, rdb, object_repository, collection_service)
