@@ -91,16 +91,21 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
     async def expire_observations(self) -> None:
         await self.presence.expire()
 
+    async def _delete_records(self, minions: list[MinionTgtOnlySchema], session: MongoAsyncClientSession) -> int:
+        ids = [row.id for row in minions]
+        deleted = await self.repo.delete_many({'_id': {'$in': ids}}, session=session)
+        await self.repo.extra_data_repository.pull_all_minions_entries(ids, session=session)
+        await self.repo.delete_task_and_policy_links(ids, session=session)
+        await self.presence.forget(list(ids), [(row.master, row.minion_id) for row in minions], session)
+        return deleted
+
     async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
 
         async with get_mongo_session_with_transaction() as session:
             query = {'_id': {'$in': minion_ids}}
             minions = await self.get_list(query, session=session, projection_model=MinionTgtOnlySchema)
-            deleted_count = await self.repo.delete_many(query, session=session)
-            await self.repo.extra_data_repository.pull_all_minions_entries(minion_ids, session=session)
-            await self.repo.delete_task_and_policy_links(minion_ids, session=session)
-            await self.presence.forget(list(minion_ids), [(row.master, row.minion_id) for row in minions], session)
+            deleted_count = await self._delete_records(minions, session)
 
         for minion in minions:
             await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore
@@ -132,13 +137,15 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         *,
         extra_data_strategy: MinionMergeExtraDataStrategy,
         conflict_strategy: MinionMergeConflictStrategy,
-        session: MongoAsyncClientSession | None = None,
+        session: MongoAsyncClientSession,
     ) -> None:
         if source_id == target_id:
             raise MinionMergeIntoItselfException()
 
-        await self.get_in_collection(target_id, collection, projection_model=EmptyModel)
-        await self.get_in_collection(source_id, collection, projection_model=EmptyModel)
+        await self.get_in_collection(target_id, collection, projection_model=EmptyModel, session=session)
+        source_minion = await self.get_in_collection(
+            source_id, collection, projection_model=MinionTgtOnlySchema, session=session
+        )
         if not await self.repo.count({'$and': [{'_id': source_id}, get_never_active_query()]}, session=session):
             raise MinionHasBeenActiveException()
 
@@ -197,8 +204,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
                 source_id, target_id, excluded_categories=sorted(dropped), session=session
             )
 
-        await self.repo.delete_many({'_id': source_id}, session=session)
-        await extra_data_repo.pull_all_minions_entries([source_id], session=session)
+        await self._delete_records([source_minion], session)
 
     @overload
     async def get_by_master_and_id(self, master: str, minion_id: str) -> MinionModel: ...

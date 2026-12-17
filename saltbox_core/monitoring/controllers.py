@@ -16,16 +16,14 @@ RETRY = timedelta(seconds=10)
 
 
 def decide(
-    row: dict[str, Any], now: datetime, success: bool | None
+    row: dict[str, Any], now: datetime, success: bool | None, *, finished_at: datetime | None = None
 ) -> tuple[dict[str, Any], list[tuple[State, datetime]]]:
+    finished = finished_at or now
     gap = missed_at(row, now)
     previous = row.get('availability', 'unknown')
     retry = row.get('ping_retry') if not gap else None
     failed = row.get('ping_failed') if retry else None
-    due = row.get('ping_due')
     changes: list[tuple[State, datetime]] = []
-    if not due or utc(due) <= now:
-        due = now + timedelta(seconds=SETTINGS.master_ping_interval)
     if gap and previous != 'unknown':
         changes.append(('unknown', gap))
         previous = 'unknown'
@@ -40,8 +38,16 @@ def decide(
     elif failed and retry and utc(retry) <= now:
         status = 'unavailable'
         retry = None
-    elif not retry and previous != 'unavailable':
-        failed, retry = now, now + RETRY
+    elif retry:
+        retry = max(utc(retry), finished)
+    elif previous != 'unavailable':
+        failed, retry = now, finished + RETRY
+
+    # A running ping covers scheduler ticks up to completion. The retry takes
+    # precedence over a shorter polling interval.
+    due = row.get('ping_due')
+    if not due or utc(due) <= finished:
+        due = max(now + timedelta(seconds=SETTINGS.master_ping_interval), retry or finished)
 
     if status != previous:
         changes.append((status, utc(failed) if status == 'unavailable' and failed else now))
@@ -82,9 +88,7 @@ async def check_one(repo: MasterRepository, periods: PeriodRepository, name: str
         return 'pending'
     result = await ping(name)
     success = None if result == 'unknown' else result == 'succeed'
-    fields, changes = decide(row, started, success)
-    if fields['ping_retry'] and fields['ping_failed'] == started:
-        fields['ping_retry'] = utc_now() + RETRY
+    fields, changes = decide(row, started, success, finished_at=utc_now())
 
     async def finish(tx: MongoTransaction) -> bool:
         if not await repo.complete_ping(row['_id'], token, fields, tx.session):

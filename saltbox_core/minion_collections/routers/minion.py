@@ -25,7 +25,6 @@ from saltbox_core.minion_collections.services.minion import MinionService, get_m
 from saltbox_core.monitoring.periods import History, Window, history_window
 from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
-from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
@@ -267,8 +266,6 @@ async def minion_merge(
     body: Annotated[MinionMergeBody, Body()],
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
-    task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
-    policy_minion_service: Annotated[PolicyMinionService, Depends(get_policy_minion_service)],
 ) -> MinionDetailSchema:
     collection = await collection_service.get_by_slug(body.collection_slug)
 
@@ -281,8 +278,6 @@ async def minion_merge(
             conflict_strategy=body.conflict_strategy,
             session=session,
         )
-        await task_minion_service.delete_by_minion_ids([body.source_id], session=session)
-        await policy_minion_service.delete_by_minion_ids([body.source_id], session=session)
 
     minion = await minion_service.get(query=body.target_id)
 

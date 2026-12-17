@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -104,7 +104,31 @@ async def _merge(minion_service, source_id, target_id, collection, extra_data_st
         collection,
         extra_data_strategy=extra_data_strategy,
         conflict_strategy=conflict_strategy,
+        session=None,
     )
+
+
+async def test_merge_blocks_late_registration_but_accepts_new_event(minion_service, collection, mocked_db, mocker):
+    now = datetime.now(UTC)
+    mocker.patch('saltbox_core.monitoring.presence_repository.utc_now', return_value=now)
+    await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
+    source_id = await _create_minion(mocked_db, 'phantom')
+    target_id = await _create_minion(mocked_db, 'real', last_activity=now)
+    await _merge(
+        minion_service,
+        source_id,
+        target_id,
+        collection,
+        MinionMergeExtraDataStrategy.USE_TARGET,
+        MinionMergeConflictStrategy.ERROR,
+    )
+
+    late = await minion_service.create_missing('master1', ['phantom'], stamp=now - timedelta(seconds=1))
+    assert late == ([], [])
+    assert mocked_db['minions'].collection.distinct('_id') == [target_id]
+    fresh = await minion_service.create_missing('master1', ['phantom'], stamp=now + timedelta(seconds=1))
+    assert fresh == (['phantom'], [])
+    assert mocked_db['minions'].collection.find_one({'minion_id': 'phantom'})['_id'] != source_id
 
 
 async def test_merge_appends_source_items(minion_service, collection, mocked_db, single_item_category):
@@ -295,9 +319,7 @@ async def test_merge_target_outside_collection(minion_service, collection, mocke
         )
 
 
-async def test_merge_route_deletes_source_memberships(
-    minion_service, collection, mocked_db, mocker, task_minion_service, policy_minion_service
-):
+async def test_merge_route_deletes_source_memberships(minion_service, collection, mocked_db, mocker):
     source_id = await _create_minion(mocked_db, 'phantom')
     target_id = await _create_minion(mocked_db, 'real')
     for collection_name in ('task_minions', 'policy_minions'):
@@ -319,8 +341,6 @@ async def test_merge_route_deletes_source_memberships(
         MinionMergeBody(collection_slug='root', source_id=source_id, target_id=target_id),
         minion_service,
         collection_service,
-        task_minion_service,
-        policy_minion_service,
     )
 
     assert minion.id == target_id

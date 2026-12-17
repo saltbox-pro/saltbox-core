@@ -168,6 +168,36 @@ async def test_empty_list_response_duplicate_and_pause(database, monitor):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('interval', [2, 60])
+async def test_ping_timeout_preserves_retry_and_first_failure(database, mocker, interval):
+    from saltbox_core.masters.repositories.master_repository import MasterRepository
+    from saltbox_core.masters.services.master_service import get_master_service
+
+    master = await database.master.insert_one({'master_id': 'a', 'status': 'accepted'})
+    service = get_master_service(MasterRepository(database))
+    mocker.patch.object(controllers.SETTINGS, 'master_ping_interval', interval)
+    clock = mocker.patch.object(controllers, 'utc_now', return_value=START)
+
+    async def ping(name):
+        if clock.return_value == START:
+            return 'succeed'
+        clock.return_value += timedelta(seconds=controllers.PING_TIMEOUT)
+        return 'timeout'
+
+    mocker.patch.object(controllers, 'ping', side_effect=ping)
+    assert await service.ping_due('a') == 'succeed'
+    clock.return_value = at(interval)
+    assert await service.ping_due('a') == 'timeout'
+    assert await service.ping_due('a') == 'pending'
+    clock.return_value += timedelta(seconds=10)
+    assert await service.ping_due('a') == 'timeout'
+    assert sequence(database, master.inserted_id) == [
+        ('available', START, at(interval)),
+        ('unavailable', at(interval), None),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_concurrent_ping_and_late_result(database, mocker):
     from saltbox_core.masters.repositories.master_repository import MasterRepository
     from saltbox_core.masters.services.master_service import get_master_service

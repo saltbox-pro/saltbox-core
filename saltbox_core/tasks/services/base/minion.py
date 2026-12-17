@@ -2,7 +2,6 @@ from collections.abc import AsyncIterator, Callable
 from typing import Any, ClassVar, Literal
 
 from pydantic import BaseModel
-from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
 from redis import exceptions as redis_exceptions
 from redis.asyncio import Redis
 
@@ -74,11 +73,6 @@ class BaseMinionService[
             logger.error(e)
         except ObjectNotFoundException:
             logger.debug(f'Object "{self.repo.Meta.collection_name}" for notifying not found by query: {obj_id}')
-
-    async def delete_by_minion_ids(
-        self, minion_ids: list[PyObjectId], *, session: MongoAsyncClientSession | None = None
-    ) -> int:
-        return await self.repo.delete_many({'minion_inner_id': {'$in': minion_ids}}, session=session)
 
     async def apply_job_result(
         self,
