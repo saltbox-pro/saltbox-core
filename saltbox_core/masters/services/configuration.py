@@ -1,25 +1,22 @@
 import asyncio
-from datetime import timedelta
 from typing import Any, Literal
 
 from redis.exceptions import RedisError
 
-from saltbox_bridge_messages import MAX_LOOP_INTERVAL, ConfigurationValues, ControllerConfiguration, MasterStatus
+from saltbox_bridge_messages import (
+    MAX_LOOP_INTERVAL,
+    READ_ONLY_SALT,
+    ConfigurationValues,
+    ControllerConfiguration,
+    MasterStatus,
+)
 from saltbox_core.masters.schemas.configuration import (
-    ConfigurationChange,
-    ConfigurationParameter,
-    MasterConfigurationModel,
-    MasterConfigurationProjection,
-    MasterConfigurationView,
-    OperationStatus,
+    ConfigurationParameterSchema,
+    MasterConfigurationProjectionSchema,
+    MasterConfigurationViewSchema,
 )
 from saltbox_sdk.db.redis.config import get_redis_now
-from saltbox_sdk.utilities.helpers import utc_now
 
-# Two missed five-minute Bridge checks.
-STALE_AFTER = timedelta(minutes=10)
-ACTIVE = ('sending', 'restarting', 'unknown')
-CONFIRMATION_TIMEOUT = timedelta(minutes=3)
 SECTIONS: tuple[Literal['salt', 'bridge'], ...] = ('salt', 'bridge')
 SOURCES: tuple[Literal['running', 'saved'], ...] = ('running', 'saved')
 
@@ -76,25 +73,19 @@ def effective_saved(snapshot: ControllerConfiguration, section: str, name: str) 
     return value
 
 
-def is_applied(snapshot: ControllerConfiguration) -> bool:
-    for group in SECTIONS:
-        running = getattr(snapshot.running, group)
-        for key, value in getattr(snapshot.saved, group).items():
-            if key not in running or running[key] not in (value, effective_saved(snapshot, group, key)):
-                return False
-    return snapshot.saved.custom == snapshot.running.custom
-
-
-def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter]:
+def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameterSchema]:
     result = []
     for section in SECTIONS:
         running = getattr(snapshot.running, section)
         saved = getattr(snapshot.saved, section)
-        for name in dict.fromkeys([*running, *saved]):
+        managed = getattr(snapshot.managed, section)
+        for name in dict.fromkeys([*running, *saved, *managed]):
             result.append(
-                ConfigurationParameter(
+                ConfigurationParameterSchema(
                     section=section,
                     name=name,
+                    editable=section != 'salt' or name not in READ_ONLY_SALT,
+                    managed=name in managed,
                     **editor_fields(section, name),
                     values={
                         **({'running': running[name]} if name in running else {}),
@@ -113,10 +104,12 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
             if name in entries:
                 custom[source] = entries[name]
         result.append(
-            ConfigurationParameter(
+            ConfigurationParameterSchema(
                 section='salt',
                 name=name,
                 kind='custom',
+                editable=snapshot.catalog is not None,
+                managed=name in snapshot.managed.custom,
                 values=custom,
                 pending=custom.get('running') != custom.get('saved'),
                 nullable=True,
@@ -128,93 +121,14 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
     return result
 
 
-def confirms_pending(target: ControllerConfiguration, changes: list[ConfigurationChange]) -> bool:
-    # Do not attribute an independent runtime change to the author of the saved file.
-    pending = {(row.section, row.name) for row in parameters(target) if row.pending or 'running' not in row.values}
-    return all(change.source == 'running' and (change.section, change.name) in pending for change in changes)
-
-
-def configuration_view(
-    master: MasterConfigurationProjection, version: MasterConfigurationModel | None
-) -> MasterConfigurationView:
-    state = master.configuration
-    snapshot = version.snapshot if version else None
-    confirmed = state.confirmed_at if state else None
-    now = utc_now()
-    operation = OperationStatus.model_validate(version.latest.model_dump()) if version and version.latest else None
-    waiting = bool(operation and operation.result in ACTIVE)
-    error = state.error if state else None
-    if waiting and operation and now - operation.requested_at >= CONFIRMATION_TIMEOUT:
-        # A browser that was closed during restart must see the timeout on its first GET.
-        operation = operation.model_copy(update={'result': 'unconfirmed', 'reason': 'timeout'})
-        error = 'unavailable'
-    stale = confirmed is None or now - confirmed >= STALE_AFTER or bool(error)
-    return MasterConfigurationView(
-        editable=bool(
-            master.status == MasterStatus.ACCEPTED
-            and snapshot
-            and snapshot.write_protocol == 2
-            and not stale
-            and not waiting
-        ),
-        edit_token=snapshot.source_revision if snapshot else None,
+def configuration_view(master: MasterConfigurationProjectionSchema) -> MasterConfigurationViewSchema:
+    snapshot = master.snapshot()
+    return MasterConfigurationViewSchema(
+        editable=bool(master.status == MasterStatus.ACCEPTED and master.availability == 'available' and snapshot),
         catalog=snapshot.catalog if snapshot else None,
-        operation=operation,
-        revision=state.revision if state else 0,
-        checked_at=state.checked_at if state else None,
-        confirmed_at=confirmed,
-        error=error,
-        stale=stale and confirmed is not None,
-        salt_version=snapshot.salt_version if snapshot else None,
-        bridge_version=snapshot.bridge_version if snapshot else None,
+        confirmed_at=master.configuration.confirmed_at if master.configuration else None,
+        error=None,
+        salt_version=master.salt_version,
+        bridge_version=master.bridge_version,
         parameters=parameters(snapshot) if snapshot else [],
     )
-
-
-def compare_snapshots(before: ControllerConfiguration, after: ControllerConfiguration) -> list[ConfigurationChange]:
-    changes = []
-    for section in SECTIONS:
-        version = f'{section}_version'
-        if getattr(before, version) != getattr(after, version):
-            changes.append(
-                ConfigurationChange(
-                    section=section,
-                    name=version,
-                    source='version',
-                    values={'before': getattr(before, version), 'after': getattr(after, version)},
-                )
-            )
-        for source in SOURCES:
-            old = getattr(getattr(before, source), section)
-            new = getattr(getattr(after, source), section)
-            for name in dict.fromkeys([*old, *new]):
-                if name in old and name in new and old[name] == new[name]:
-                    continue
-                changes.append(
-                    ConfigurationChange(
-                        section=section,
-                        name=name,
-                        source=source,
-                        values={
-                            **({'before': old[name]} if name in old else {}),
-                            **({'after': new[name]} if name in new else {}),
-                        },
-                    )
-                )
-    for source in SOURCES:
-        previous = getattr(before, source).custom
-        current = getattr(after, source).custom
-        for name in sorted(previous.keys() | current.keys()):
-            if previous.get(name) != current.get(name):
-                changes.append(
-                    ConfigurationChange(
-                        section='salt',
-                        name=name,
-                        source=source,
-                        values={
-                            **({'before': previous[name]} if name in previous else {}),
-                            **({'after': current[name]} if name in current else {}),
-                        },
-                    )
-                )
-    return changes

@@ -90,45 +90,24 @@ async def test_process_grains_sets_last_activity(minion_service, mocked_db):
     assert mocked_db['minions'].collection.find_one({'minion_id': 'new'})['last_activity'] is not None
 
 
-async def test_grains_keep_latest_event_within_registration(minion_service, mocked_db):
+async def test_grains_follow_receipt_order(minion_service, mocked_db):
+    await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
     oid = await _create_minion(mocked_db, 'existing')
-    latest = datetime(2026, 1, 1, 10, 5, tzinfo=UTC)
-    earlier = latest.replace(minute=0)
-
-    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 13'}, stamp=latest)
-    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 12'}, stamp=earlier)
-    assert _minion(mocked_db, oid)['grains']['os'] == 'Debian 13'
-
-    await minion_service.process_grains('master1', 'existing', {'os': 'Debian 14'}, stamp=latest.replace(minute=6))
+    for os_name in ['Debian 13', 'Debian 12', 'Debian 14']:
+        await minion_service.process_grains('master1', 'existing', {'os': os_name}, registered=True)
+        assert _minion(mocked_db, oid)['grains']['os'] == os_name
+        assert 'grains_stamp' not in _minion(mocked_db, oid)
+    await minion_service.process_grains('master2', 'existing', {'os': 'other'}, registered=True)
     assert _minion(mocked_db, oid)['grains']['os'] == 'Debian 14'
-
-
-async def test_delayed_grains_are_bound_to_the_registration(minion_service, mocked_db):
-    old = datetime(2026, 1, 1, tzinfo=UTC)
-    registration = datetime(2026, 1, 2, tzinfo=UTC)
-    created = datetime(2026, 1, 3, tzinfo=UTC)
-    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
-    assert not await mocked_db['minions'].find_one({'minion_id': 'same'})
-
-    oid = await _create_minion(mocked_db, 'same', grains={'os': 'new'})
-    await mocked_db['minions'].update_one({'_id': oid}, {'$set': {'created': created}})
-    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
-    assert _minion(mocked_db, oid)['grains']['os'] == 'new'
-    await mocked_db['minions'].update_one({'_id': oid}, {'$set': {'presence_registration': registration}})
-    await minion_service.process_grains('master1', 'same', {'os': 'old'}, stamp=old)
-    assert _minion(mocked_db, oid)['grains']['os'] == 'new'
-
-    await minion_service.process_grains('master1', 'same', {'os': 'current'}, stamp=registration)
-    assert _minion(mocked_db, oid)['grains']['os'] == 'current'
-    assert _minion(mocked_db, oid)['last_activity'] is None
 
 
 @pytest.mark.parametrize(('gateway', 'address'), [(False, None), (True, None), ('192.0.2.1', '192.0.2.1')])
 async def test_job_grains_accept_gateway_flags_without_changing_raw_return(minion_service, mocked_db, gateway, address):
     oid = await _create_minion(mocked_db, 'existing')
+    await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
     grains = {'id': 'existing', 'ip4_gw': gateway, 'ip_gw': bool(gateway)}
 
-    await minion_service.process_grains('master1', 'existing', grains, stamp=datetime.now(UTC))
+    await minion_service.process_grains('master1', 'existing', grains, registered=True)
 
     row = _minion(mocked_db, oid)
     assert row['grains']['ip4_gw'] == address

@@ -128,3 +128,30 @@ async def test_minion_bulk_delete(minion_service, collection_service, mocked_db)
     assert response.status_code == status.HTTP_204_NO_CONTENT
     assert await _minion_ids(minion_service) == {'m3', 'm4'}
     assert _refs(mocked_db) == ([kept_id, other_collection_id],) * 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bulk', [False, True])
+async def test_service_delete_cleans_history_and_links(minion_service, mocked_db, tiq_tasks, bulk):
+    from saltbox_sdk.utilities.helpers import utc_now
+
+    before = utc_now()
+    removed = await _create_minion(minion_service, 'removed')
+    kept = await _create_minion(minion_service, 'kept')
+    _add_refs(mocked_db, removed, kept)
+    periods = mocked_db['availability_periods'].collection
+    periods.insert_many([{'kind': 'minion', 'subject_id': oid} for oid in (removed, kept)])
+    signals = mocked_db['presence_signals'].collection
+    signals.insert_one({'subjects': [removed, kept], 'until': before})
+
+    if bulk:
+        count = await minion_service.delete_many({'minion_id': 'removed'})
+    else:
+        count = await minion_service.delete(removed)
+
+    assert count == 1
+    assert [row['subject_id'] for row in periods.find()] == [kept]
+    assert signals.find_one({'subjects': kept})['subjects'] == [removed, kept]
+    assert signals.count_documents({}) == 1
+    assert _refs(mocked_db) == ([kept],) * 3
+    tiq_tasks.delete_minion_salt_keys_task.kiq.assert_awaited_once_with(minion_id='removed', master_id='master1')

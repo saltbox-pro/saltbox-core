@@ -22,7 +22,7 @@ dependencies = [
     "python-slugify~=8.0.4",
     "redis~=5.2.0",
     "ruamel.yaml~=0.18.5",
-    "saltbox-bridge-messages @ git+https://dev.saltbox.pro/saltbox/saltbox-bridge-messages/@b63691a7da8901778a8ca1eff606ae91515fcfee",
+    "saltbox-bridge-messages @ git+https://dev.saltbox.pro/saltbox/saltbox-bridge-messages/@faa03198577711f744db0f8d8120df25f3155212",
     # Dependencies from Salt.Box Team server.
     # - Prefer tag or commit hash over branch to specify version.
     # - Prefer long hash over short hash for pip efficiency.

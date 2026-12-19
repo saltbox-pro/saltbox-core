@@ -1,6 +1,6 @@
 import re
 from collections.abc import AsyncIterator
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Annotated, Any, ClassVar, overload
 
 import pymongo
@@ -17,14 +17,13 @@ from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRep
 from saltbox_core.minion_collections.schemas.collection import CollectionBaseTreeModel
 from saltbox_core.minion_collections.schemas.minion import MinionCreateSchema, MinionModel
 from saltbox_core.minion_collections.utils.activity_filter import (
-    get_minion_active_dt,
+    get_active_query,
     get_never_active_condition,
     get_not_active_condition,
     parse_bool_filter,
 )
 from saltbox_core.minion_collections.utils.collection_filter import COLLECTION_FILTER_FIELD, parse_collection_filter
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind, build_unique_values_stages
-from saltbox_core.monitoring.periods import RECONNECT, utc
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
 from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
 from saltbox_sdk.db.mongo.aggregations import (
@@ -120,20 +119,7 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
     async def is_not_active_query_override(
         self, field_name: str, field_match: re.Match, field_value: Any, full_raw_query: dict
     ) -> dict[str, Any]:
-        active_dt = get_minion_active_dt()
-        now = utc_now()
-        active = {
-            '$or': [
-                {
-                    'presence_status': 'online',
-                    '$and': [
-                        {'$or': [{'presence_expires': None}, {'presence_expires': {'$gt': now}}]},
-                        {'$or': [{'presence_lost': None}, {'presence_lost': {'$gt': now - RECONNECT}}]},
-                    ],
-                },
-                {'presence_status': None, 'last_activity': {'$gte': active_dt}},
-            ]
-        }
+        active = get_active_query()
         return {'$nor': [active]} if parse_bool_filter(field_name, field_value) else active
 
     async def prepare_item_group(self, query: dict, fields: list[str]) -> dict:
@@ -278,26 +264,10 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         else:
             return await self.get(query=query)
 
-    async def update_registered_grains(
-        self, master: str, minion_id: str, grains: dict[str, Any], *, stamp: datetime
-    ) -> None:
-        # Check both registration and event order in the same write. Other jobs also advance last_activity.
+    async def update_registered_grains(self, master: str, minion_id: str, grains: dict[str, Any]) -> None:
         await self.collection.update_one(
-            {
-                'master': master,
-                'minion_id': minion_id,
-                '$and': [
-                    {
-                        '$or': [
-                            {'presence_registration': {'$lte': stamp}},
-                            {'presence_registration': None, 'created': {'$lte': stamp}},
-                            {'presence_registration': None, 'created': None},
-                        ]
-                    },
-                    {'$or': [{'grains_stamp': None}, {'grains_stamp': {'$lt': stamp}}]},
-                ],
-            },
-            {'$set': {'grains': grains, 'grains_stamp': stamp, 'modified': utc_now()}},
+            {'master': master, 'minion_id': minion_id},
+            {'$set': {'grains': grains, 'modified': utc_now()}},
         )
 
     async def create_many(
@@ -305,15 +275,11 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         data: list[MinionCreateSchema],
         *,
         ordered: bool = True,
-        registration: datetime | None = None,
         session: MongoAsyncClientSession | None = None,
     ) -> list[PyObjectId]:
         documents = []
         for item in data:
             document = await self.prepare_creation_data(item, session=session)
-            if registration is not None:
-                # The event that actually created this ObjectId may be retried after insertion.
-                document['presence_registration'] = min(utc(registration), utc(document['created']))
             documents.append(document)
 
         result = await self.collection.insert_many(documents=documents, ordered=ordered, session=session)
@@ -819,8 +785,6 @@ class MinionRepository(BaseMongoRepository[MinionModel]):
         collection_index_to_keys: ClassVar[dict[str, _IndexKeyHint]] = {
             'minion_id_master_unique_index_asc': [('minion_id', pymongo.ASCENDING), ('master', pymongo.ASCENDING)],
             'master_asc': [('master', pymongo.ASCENDING)],
-            'presence_expires_asc': [('presence_expires', 1)],
-            'presence_lost_asc': [('presence_lost', 1)],
             'created_asc': [('created', pymongo.ASCENDING)],
             'last_activity_asc': [('last_activity', pymongo.ASCENDING)],
             'grains_wildcard': [('grains.$**', pymongo.ASCENDING)],

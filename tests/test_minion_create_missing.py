@@ -90,7 +90,7 @@ async def test_presence_creates_minions_and_requests_grains(services):
     )
 
     minion_service.create_missing.assert_awaited_once_with(
-        master_id='salt', minion_ids=['new', 'never-active'], stamp=datetime(2026, 1, 2, 3, 4, 5, 123456)
+        master_id='salt', minion_ids=['new', 'never-active'], require_accepted=True
     )
     job = job_service.create.await_args.kwargs['data']
     assert (job.tgt, job.tgt_type, job.salt_master, job.fun) == (
@@ -185,7 +185,7 @@ async def test_get_minion_ids_with_active_jobs(mocked_db, mocker):
 @pytest.mark.parametrize(
     'tag', ['salt/job/20261102120000000000/ret/new', 'salt/job/20261102120000000000/new', 'salt/presence/present']
 )
-async def test_missing_stamp_cannot_recreate_deleted_minion(services, tag):
+async def test_discovery_does_not_depend_on_stamp(services, tag):
     minions, jobs = services
     if tag.endswith('/present'):
         handler = PresenceMessageHandler(redis_client=None, minion_service=minions, job_service=jobs)
@@ -200,8 +200,7 @@ async def test_missing_stamp_cannot_recreate_deleted_minion(services, tag):
         master_id='salt',
         data={'fun': 'grains.items', 'present': ['new'], 'minions': ['new']},
     )
-    minions.create_missing.assert_not_awaited()
-    jobs.create.assert_not_awaited()
+    minions.create_missing.assert_awaited_once()
 
 
 async def test_job_return_creates_minion(services):
@@ -219,7 +218,7 @@ async def test_job_return_creates_minion(services):
         match=match, master_id='salt', data={'fun': 'test.ping', '_stamp': STAMP.isoformat()}
     )
 
-    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], stamp=STAMP)
+    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], require_accepted=True)
     job_service.create.assert_awaited_once()
 
 
@@ -234,7 +233,7 @@ async def test_new_grains_job_does_not_request_grains(services):
         match=match, master_id='salt', data={'fun': 'grains.items', 'minions': ['new'], '_stamp': STAMP.isoformat()}
     )
 
-    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], stamp=STAMP)
+    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], require_accepted=True)
     job_service.create.assert_not_awaited()
 
 
@@ -249,7 +248,7 @@ async def test_grains_return_does_not_request_grains(services):
         match=match, master_id='salt', data={'fun': 'grains.items', '_stamp': STAMP.isoformat()}
     )
 
-    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], stamp=STAMP)
+    minion_service.create_missing.assert_awaited_once_with(master_id='salt', minion_ids=['new'], require_accepted=True)
     job_service.create.assert_not_awaited()
 
 
@@ -356,7 +355,7 @@ async def test_grains_error_is_still_presence(services, mocker, status, result):
             SimpleNamespace(source=None),
         )
     minions.process_grains.assert_not_awaited()
-    minions.process_presence.assert_awaited_once_with('salt', ['m'], stamp=stamp, response=True)
+    minions.process_presence.assert_awaited_once_with('salt', ['m'], stamp=mocker.ANY)
 
 
 @pytest.mark.parametrize(('stamped', 'retcode'), [(True, 0), (False, 0), (True, 1)])
@@ -392,14 +391,14 @@ async def test_grains_redelivery_uses_the_current_payload_status_and_time(servic
                 '_stamp': stamp.isoformat() if stamped else None,
             },
         )
-    if stamped and not retcode:
-        minions.process_grains.assert_awaited_once_with('salt', 'm', {'os': 'current'}, stamp=stamp)
+    if not retcode:
+        minions.process_grains.assert_awaited_once_with('salt', 'm', {'os': 'current'}, registered=True)
     else:
         minions.process_grains.assert_not_awaited()
 
 
 @pytest.mark.parametrize('metadata', [{}, {'_stamp': None}, {'_stamp': 'invalid'}])
-async def test_return_without_event_time_keeps_result_without_marking_presence(services, mocker, metadata):
+async def test_return_without_event_time_confirms_presence(services, mocker, metadata):
     from types import SimpleNamespace
 
     minions, jobs = services
@@ -420,8 +419,8 @@ async def test_return_without_event_time_keeps_result_without_marking_presence(s
     save.assert_awaited_once()
     assert save.await_args.kwargs['data']['stamp'] is None
     processed.assert_awaited_once()
-    minions.create_missing.assert_not_awaited()
-    minions.process_presence.assert_not_awaited()
+    minions.create_missing.assert_awaited_once()
+    minions.process_presence.assert_awaited_once()
     metrics.assert_not_awaited()
 
 
@@ -447,35 +446,40 @@ async def test_presence_failure_preserves_job_return(services, mocker):
     minions.process_presence.assert_awaited_once()
 
 
-async def test_bad_future_clock_cannot_block_corrected_registration(minion_service):
-    await minion_service.repo.collection.database['master'].insert_one({'master_id': 'salt', 'status': 'accepted'})
-    await minion_service.create_missing('salt', ['new'], stamp=datetime(2099, 1, 1, tzinfo=UTC))
-    record = await minion_service.repo.collection.find_one({'minion_id': 'new'})
-    assert record['presence_registration'] == record['created']
+async def test_rejected_controller_cannot_register(minion_service, mocked_db):
+    await mocked_db['master'].insert_one({'master_id': 'salt', 'status': 'rejected'})
+    assert await minion_service.create_missing('salt', ['m'], require_accepted=True) == ([], [])
+    assert not await mocked_db['minions'].find_one({'master': 'salt'})
 
 
-async def test_old_salt_event_cannot_request_grains_or_register_new_clients(minion_service, mocked_db):
-    registered = datetime(2026, 1, 2, tzinfo=UTC)
-    old = datetime(2026, 1, 1, tzinfo=UTC)
-    await mocked_db['master'].insert_one({'master_id': 'salt', 'status': 'accepted', 'created': old})
-    await mocked_db['master'].insert_one({'master_id': 'recreated', 'status': 'accepted', 'created': registered})
-    await mocked_db['minions'].insert_one({'master': 'salt', 'minion_id': 'm', 'created': registered})
-    assert await minion_service.create_missing('salt', ['m'], stamp=old) == ([], [])
-    assert await minion_service.create_missing('recreated', ['m'], stamp=old) == ([], [])
-    assert not await mocked_db['minions'].find_one({'master': 'recreated'})
-    assert await minion_service.create_missing('salt', ['m'], stamp=registered) == ([], ['m'])
+async def test_delayed_presence_creates_new_registration_after_delete(minion_service, mocked_db, mocker, services):
+    from types import SimpleNamespace
 
+    async def transact(work):
+        return await work(SimpleNamespace(session=None))
 
-async def test_delayed_event_does_not_restore_deleted_registration(minion_service, mocked_db, mocker):
-    from saltbox_core.monitoring.presence_repository import SignalRepository
+    mocker.patch('saltbox_core.monitoring.presence.transact', transact)
+    mocker.patch('saltbox_core.salt.tiq_tasks.delete_minion_salt_keys_task.kiq', new=mocker.AsyncMock())
+    await mocked_db['master'].insert_one({'master_id': 'salt', 'status': 'accepted'})
+    clients = mocked_db['minions'].collection
+    periods = mocked_db['availability_periods'].collection
+    first = datetime(2026, 1, 1, tzinfo=UTC)
+    delayed = datetime(2026, 1, 2, tzinfo=UTC)
+    received = datetime(2026, 1, 3, tzinfo=UTC)
+    mocker.patch('saltbox_core.salt.handlers.presence_handler.utc_now', return_value=received)
+    await minion_service.create_missing('salt', ['pc'], require_accepted=True)
+    old_id = clients.find_one({'minion_id': 'pc'})['_id']
+    periods.insert_one({'kind': 'minion', 'subject_id': old_id, 'started_at': first})
+    await minion_service.delete_by_ids([old_id])
 
-    boundary = datetime(2026, 1, 2, tzinfo=UTC)
-    for master in ('salt', 'elsewhere'):
-        await mocked_db['master'].insert_one({'master_id': master, 'status': 'accepted'})
-    mocker.patch('saltbox_core.monitoring.presence_repository.utc_now', return_value=boundary)
-    archive = SignalRepository(mocked_db)
-    await archive.remember_removal([('salt', 'removed')], None)
-    assert await minion_service.create_missing('salt', ['removed', 'other'], stamp=boundary) == (['other'], [])
-    assert await minion_service.create_missing('elsewhere', ['removed'], stamp=boundary) == (['removed'], [])
-    later = datetime(2026, 1, 3, tzinfo=UTC)
-    assert await minion_service.create_missing('salt', ['removed'], stamp=later) == (['removed'], [])
+    _, jobs = services
+    handler = PresenceMessageHandler(redis_client=None, minion_service=minion_service, job_service=jobs)
+    with pytest.raises(StopProcessing):
+        await handler.handle('salt', 'salt/presence/present', {'present': ['pc'], '_stamp': delayed.isoformat()})
+
+    new = clients.find_one({'master': 'salt', 'minion_id': 'pc'})
+    assert new is not None and new['_id'] != old_id
+    assert new['last_activity'].replace(tzinfo=UTC) == received
+    assert not periods.find_one({'subject_id': old_id})
+    assert [row['started_at'].replace(tzinfo=UTC) for row in periods.find({'subject_id': new['_id']})] == [received]
+    assert jobs.create.await_args.kwargs['data'].tgt == ['pc']

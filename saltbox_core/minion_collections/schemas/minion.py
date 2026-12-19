@@ -2,13 +2,11 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, ClassVar, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
-from saltbox_core.monitoring.periods import RECONNECT, utc
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId, QueryParams, SortParams
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin, SkipLimitParams
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime as TimezoneAwareDatetime
-from saltbox_sdk.utilities.helpers import utc_now
 
 
 class GrainsSchema(BaseModel):
@@ -152,22 +150,8 @@ class MinionAggregatedFieldsMixin(BaseModel):
 
 class MinionActivityFieldsMixin(BaseModel):
     presence_status: Literal['online', 'offline', 'unknown'] = 'unknown'
-    presence_lost: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
-    presence_expires: TimezoneAwareDatetime | None = Field(default=None, exclude=True)
     is_never_active: bool = Field(title='Never active', default=False)
     is_not_active: bool = Field(title='Not active', default=False)
-
-    @model_validator(mode='before')
-    @classmethod
-    def check_observation(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        now = utc_now()
-        if isinstance(data.get('presence_expires'), datetime) and utc(data['presence_expires']) <= now:
-            return {**data, 'presence_status': 'unknown', 'is_not_active': True}
-        if isinstance(data.get('presence_lost'), datetime) and utc(data['presence_lost']) + RECONNECT <= now:
-            return {**data, 'presence_status': 'offline', 'is_not_active': True}
-        return data
 
 
 class MinionReadonlyFieldsMixin(BaseModel):
@@ -252,14 +236,10 @@ class GrainsIdOnlySchema(BaseModel):
 class MinionForGrainsRequestSchema(IDMixin):
     minion_id: str
     created: TimezoneAwareDatetime | None = None
-    presence_registration: TimezoneAwareDatetime | None = None
     last_activity: TimezoneAwareDatetime | None = None
     grains: GrainsIdOnlySchema = Field(default_factory=GrainsIdOnlySchema)
 
-    def needs_grains(self, at: datetime | None) -> bool:
-        registration = self.presence_registration or self.created
-        if at and registration and utc(at) < utc(registration):
-            return False
+    def needs_grains(self) -> bool:
         return self.last_activity is None or self.grains.id is None
 
 

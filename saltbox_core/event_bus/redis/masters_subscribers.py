@@ -60,11 +60,7 @@ async def configuration_ready(
     message: BridgeMessageBase,
     master_service: MasterService = Context(),  # noqa: B008
 ) -> None:
-    try:
-        await master_service.refresh_configuration(message.master)
-    except ObjectNotFoundException:
-        # A controller can be removed or rejected while a request is in flight.
-        return
+    await master_service.on_connect(message.master, None)
 
 
 @router.subscriber('sync_saltbox_done')

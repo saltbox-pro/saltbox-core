@@ -1,46 +1,61 @@
+from enum import StrEnum
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from saltbox_bridge_messages import ConfigurationValues, ControllerConfiguration, MasterStatus, OptionHint
-from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
+from saltbox_sdk.db.mongo.schemas_base import IDMixin
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
 
-type OperationReason = Literal['timeout', 'transport', 'invalid_response', 'internal']
 ConfigurationError = Literal['unavailable', 'invalid_response', 'read_failed', 'invalid_configuration', 'unsupported']
 
 
-class ConfigurationState(BaseModel):
-    request_time_us: int
-    checked_at: Iso8601ZDatetime
-    confirmed_at: Iso8601ZDatetime | None = None
-    error: ConfigurationError | None = None
-    revision: int = 0
+class MasterConfigurationAction(StrEnum):
+    CONFIGURE = 'configure'
 
 
-class OperationStatus(BaseModel):
-    operation_id: str
-    result: str
-    reason: OperationReason | None = None
-    action: str
-    actor: str
-    requested_at: Iso8601ZDatetime
+class ConfigurationStateSchema(BaseModel):
+    running: ConfigurationValues
+    saved: ConfigurationValues
+    managed: ConfigurationValues
+    confirmed_at: Iso8601ZDatetime
+    catalog: dict[str, OptionHint] | None = None
 
 
-class MasterConfigurationProjection(IDMixin):
+class MasterConfigurationProjectionSchema(IDMixin):
+    master_id: str
     status: MasterStatus
-    configuration: ConfigurationState | None = None
+    availability: Literal['available', 'unavailable', 'unknown'] = 'unknown'
+    salt_version: str | None = None
+    bridge_version: str | None = None
+    configuration: ConfigurationStateSchema | None = None
+
+    def snapshot(self) -> ControllerConfiguration | None:
+        if not self.configuration or not self.salt_version or not self.bridge_version:
+            return None
+        return ControllerConfiguration(
+            salt_version=self.salt_version,
+            bridge_version=self.bridge_version,
+            running=self.configuration.running,
+            saved=self.configuration.saved,
+            managed=self.configuration.managed,
+            catalog=self.configuration.catalog,
+        )
 
 
 type ConfigurationScalar = bool | int | float | str | None
 
 
-class ConfigurationParameter(BaseModel):
+class ConfigurationParameterSchema(BaseModel):
+    model_config = ConfigDict(title='ConfigurationParameter')
+
     section: Literal['salt', 'bridge']
     name: str
     values: dict[Literal['running', 'saved'], ConfigurationScalar]
     pending: bool
+    editable: bool
+    managed: bool
     kind: str
     options: list[str]
     nullable: bool
@@ -48,83 +63,49 @@ class ConfigurationParameter(BaseModel):
     maximum: int | None
 
 
-class MasterConfigurationView(BaseModel):
-    edit_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
+type ConfigurationParameter = ConfigurationParameterSchema
+
+
+class MasterConfigurationViewSchema(BaseModel):
+    model_config = ConfigDict(title='MasterConfigurationView')
+
     catalog: dict[str, OptionHint] | None = None
     editable: bool = False
-    operation: OperationStatus | None = None
-    revision: int
-    checked_at: Iso8601ZDatetime | None
+    result: Literal['saved', 'restarting', 'applied', 'failed', 'unknown'] | None = None
     confirmed_at: Iso8601ZDatetime | None
     error: ConfigurationError | None
-    stale: bool
     salt_version: str | None
     bridge_version: str | None
     parameters: list[ConfigurationParameter]
 
 
-class ConfigurationChange(BaseModel):
-    section: Literal['salt', 'bridge']
-    name: str
-    source: Literal['running', 'saved', 'version']
-    values: dict[Literal['before', 'after'], ConfigurationScalar]
+type MasterConfigurationView = MasterConfigurationViewSchema
 
 
-class ConfigurationRevisionInfo(BaseModel):
-    revision: int
-    confirmed_at: Iso8601ZDatetime
-    actor: str | None = None
-    result: str | None = None
-    changes: list[ConfigurationChange]
+class EditSessionSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid', title='EditSession')
+    session_id: UUID
 
 
-class ConfigurationPatch(BaseModel):
-    model_config = ConfigDict(extra='forbid', strict=True)
+class ConfigurationEditorSchema(EditSessionSchema):
+    configuration: MasterConfigurationView
+
+
+class ConfigurationPatchSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True, title='ConfigurationPatch')
     section: Literal['salt', 'bridge']
     name: str = Field(pattern=r'^[a-z][a-z0-9_]*$', max_length=96)
     custom: bool = False
+    reset: bool = False
     value: ConfigurationScalar
 
 
+type ConfigurationPatch = ConfigurationPatchSchema
+
+
 class ConfigurationUpdateRequestSchema(BaseModel):
-    edit_token: str | None = Field(default=None, pattern=r'^[a-f0-9]{64}$')
     model_config = ConfigDict(extra='forbid', title='ConfigurationUpdate')
-    revision: int = Field(ge=1)
+    session_id: UUID | None = None
     operation_id: UUID
     action: Literal['save', 'save_apply', 'apply']
     changes: list[ConfigurationPatch] = Field(max_length=192)
-
-
-class ConfigurationAttempt(OperationStatus):
-    actor_name: str | None = None
-    request_hash: str
-    changes: ConfigurationValues
-    finished_at: Iso8601ZDatetime | None = None
-
-
-class MasterConfigurationModel(IDMixin):
-    controller_id: PyObjectId
-    revision: int
-    snapshot: ControllerConfiguration
-    status: Literal['saving', 'saved', 'applying', 'applied', 'failed', 'unconfirmed']
-    created_at: Iso8601ZDatetime
-    saved_at: Iso8601ZDatetime | None = None
-    applied_at: Iso8601ZDatetime | None = None
-    attempts: list[ConfigurationAttempt] = Field(default_factory=list)
-
-    @property
-    def latest(self) -> ConfigurationAttempt | None:
-        return self.attempts[-1] if self.attempts else None
-
-    @property
-    def target(self) -> ControllerConfiguration:
-        # Keep the actual snapshot for the editor until the controller confirms the save.
-        if self.saved_at or not self.latest:
-            return self.snapshot
-        return self.snapshot.model_copy(update={'saved': self.snapshot.saved.with_changes(self.latest.changes)})
-
-    @property
-    def history_time(self) -> Iso8601ZDatetime:
-        if self.latest:
-            return self.latest.finished_at or self.latest.requested_at
-        return self.saved_at or self.created_at

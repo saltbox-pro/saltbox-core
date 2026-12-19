@@ -10,6 +10,7 @@ from saltbox_core.config import APP_DESC, APP_NAME, SETTINGS
 from saltbox_core.jobs.routers.jobs_router import router as jobs_router
 from saltbox_core.masters.routers.master_route import router as masters_router
 from saltbox_core.masters.routers.system_route import router as system_router
+from saltbox_core.masters.services.configuration_audit import audit_lifespan
 from saltbox_core.minion_collections.routers.collections import router as collections_router
 from saltbox_core.minion_collections.routers.extra_data import router as extra_data_router
 from saltbox_core.minion_collections.routers.filters import router as filters_router
@@ -48,7 +49,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator:
         await discovery_client.register()
 
     try:
-        yield
+        async with audit_lifespan():
+            yield
     finally:
         await CustomRedisCache.clear_cache(get_redis_now())
         if not broker.is_worker_process:

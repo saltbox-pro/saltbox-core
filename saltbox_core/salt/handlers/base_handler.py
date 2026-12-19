@@ -60,7 +60,8 @@ class BaseMessageHandler(abc.ABC):
         """
         for tag_pattern in self.tag_patterns:
             if match := tag_pattern.match(tag):
-                await self._create_missing_minions(match=match, master_id=master_id, data=data)
+                if data.get('_observed_at', True) is not None:
+                    await self._create_missing_minions(match=match, master_id=master_id, data=data)
                 await self._handle(match=match, master_id=master_id, tag=tag, data=data)
                 return
 
@@ -77,9 +78,6 @@ class BaseMessageHandler(abc.ABC):
         if not self.is_should_create_minions(data):
             return
 
-        stamp = event_time(data.get('_stamp'))
-        if stamp is None:
-            return
         minion_ids = self.extract_minion_ids(match=match, master_id=master_id, data=data)
         if not minion_ids:
             return
@@ -87,7 +85,7 @@ class BaseMessageHandler(abc.ABC):
         created_ids, existing_ids_needing_grains = await self.minion_service.create_missing(
             master_id=master_id,
             minion_ids=minion_ids,
-            stamp=stamp,
+            require_accepted=True,
         )
 
         if not self.is_should_request_grains(data):

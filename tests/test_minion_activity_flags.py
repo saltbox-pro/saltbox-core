@@ -1,9 +1,8 @@
 import importlib
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
-from saltbox_core.config import SETTINGS
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
 from saltbox_core.minion_collections.repositories.extra_data import ExtraDataRepository
 from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
@@ -36,8 +35,8 @@ def minions(minion_repo):
         [
             {'minion_id': 'missing'},
             {'minion_id': 'none', 'last_activity': None},
-            {'minion_id': 'old', 'last_activity': now - timedelta(seconds=SETTINGS.minion_inactive_period + 60)},
-            {'minion_id': 'recent', 'last_activity': now},
+            {'minion_id': 'old', 'last_activity': now - timedelta(seconds=3600)},
+            {'minion_id': 'recent', 'presence_status': 'online', 'last_activity': now},
         ]
     )
 
@@ -66,14 +65,6 @@ async def test_is_not_active_false(minion_repo, minions):
     assert await find_minion_ids(minion_repo, {'is_not_active': {'$ne': True}}) == ['recent']
 
 
-async def test_is_not_active_uses_inactive_period(minion_repo):
-    query = await minion_repo.__prepare_query__({'is_not_active': False})
-
-    active_dt = query['$or'][1]['last_activity']['$gte']
-    assert isinstance(active_dt, datetime)
-    assert utc_now() - active_dt >= timedelta(seconds=SETTINGS.minion_inactive_period)
-
-
 async def test_flags_inside_and(minion_repo, minions):
     query = {'$and': [{'is_never_active': False}, {'is_not_active': True}]}
 
@@ -96,16 +87,14 @@ async def test_flags_are_projected_through_aggregation(minion_repo):
     assert added_fields == ['is_never_active', 'is_not_active']
 
 
-async def test_is_not_active_aggregation_uses_backend_time(minion_repo):
-    pipeline = await minion_repo.prepare_pipeline({'is_not_active': 1}, {})
+async def test_process_presence_uses_backend_time(minion_repo, mocked_db, mocker):
+    from types import SimpleNamespace
 
-    is_not_active = pipeline[0]['$addFields']['is_not_active']
-    active_dt = is_not_active['$cond'][1]['$or'][1]['$lt'][1]
-    assert isinstance(active_dt, datetime)
-    assert utc_now() - active_dt >= timedelta(seconds=SETTINGS.minion_inactive_period)
+    async def transact(work):
+        return await work(SimpleNamespace(session=None))
 
-
-async def test_process_presence_uses_backend_time(minion_repo):
+    mocker.patch('saltbox_core.monitoring.presence.transact', transact)
+    await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
     minion_repo.collection.collection.insert_one({'minion_id': 'm1', 'master': 'master1', 'last_activity': None})
     started = utc_now().replace(microsecond=0)
 
@@ -164,17 +153,17 @@ def test_migration_rewrites_legacy_extra_keys(query, expected):
     assert migration.rewrite_query(query, {('static', 'cat')}) == expected
 
 
-async def test_expired_signal_is_not_active_before_sweep(minion_repo):
+async def test_activity_filter_and_count_agree_after_silence(minion_repo):
     now = utc_now()
-    minion_repo.collection.collection.insert_many(
+    collection = minion_repo.collection.collection
+    collection.insert_many(
         [
-            {'minion_id': 'expired', 'presence_status': 'online', 'presence_expires': now - timedelta(seconds=5)},
-            {'minion_id': 'tcp', 'presence_status': 'online', 'presence_expires': None},
-            {'minion_id': 'dropped', 'presence_status': 'online', 'presence_lost': now - timedelta(seconds=17)},
-            {'minion_id': 'wait', 'presence_status': 'online', 'presence_lost': now - timedelta(seconds=3)},
-            {'minion_id': 'zmq', 'presence_status': 'online', 'presence_expires': now + timedelta(seconds=120)},
-            {'minion_id': 'lost', 'presence_status': 'offline', 'last_activity': now},
+            {'minion_id': 'online', 'presence_status': 'online', 'last_activity': now - timedelta(hours=2)},
+            {'minion_id': 'offline', 'presence_status': 'offline', 'last_activity': now},
+            {'minion_id': 'unknown', 'presence_status': 'unknown', 'last_activity': now},
         ]
     )
-    assert await find_minion_ids(minion_repo, {'is_not_active': False}) == ['tcp', 'wait', 'zmq']
-    assert await find_minion_ids(minion_repo, {'is_not_active': True}) == ['dropped', 'expired', 'lost']
+    inactive = await find_minion_ids(minion_repo, {'is_not_active': True})
+    assert inactive == ['offline', 'unknown']
+    pipeline = await minion_repo.prepare_pipeline({'minion_id': 1, 'is_not_active': 1}, {})
+    assert sorted(row['minion_id'] for row in collection.aggregate(pipeline) if row['is_not_active']) == inactive

@@ -1,6 +1,6 @@
 from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Annotated, Any, get_args, get_origin, overload
+from typing import Annotated, Any, get_args, get_origin, overload, override
 
 from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
@@ -9,7 +9,6 @@ from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 
 from saltbox_core.masters.repositories.master_repository import (
     get_master_repository,
-    observation_query,
 )
 from saltbox_core.minion_collections.exceptions import (
     MinionHasBeenActiveException,
@@ -32,11 +31,11 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
-from saltbox_core.monitoring.periods import History, Window
+from saltbox_core.monitoring.periods import HistoryViewSchema, HistoryWindowSchema
 from saltbox_core.monitoring.presence import PresenceService, get_presence_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
-from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
+from saltbox_sdk.db.mongo.transaction import MongoTransaction, get_managed_transaction, transact
 from saltbox_sdk.exceptions import DuplicateKeyException, ObjectNotFoundException
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService, ProjectionModel
 from saltbox_sdk.utilities.helpers import utc_now
@@ -81,35 +80,58 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         super().__init__(repo)
         self.presence = presence
 
-    async def activity_history(self, mid: PyObjectId, collection: CollectionModel, window: Window) -> History:
-        async def read(tx: MongoTransaction) -> History:
+    async def activity_history(
+        self, mid: PyObjectId, collection: CollectionModel, window: HistoryWindowSchema
+    ) -> HistoryViewSchema:
+        async def read(tx: MongoTransaction) -> HistoryViewSchema:
             await self.get_in_collection(mid, collection, projection_model=EmptyModel, session=tx.session)
             return await self.presence.history(mid, window, tx.session)
 
         return await transact(read)
 
-    async def expire_observations(self) -> None:
-        await self.presence.expire()
-
-    async def _delete_records(self, minions: list[MinionTgtOnlySchema], session: MongoAsyncClientSession) -> int:
-        ids = [row.id for row in minions]
+    async def _delete_records(self, ids: list[PyObjectId], session: MongoAsyncClientSession) -> int:
         deleted = await self.repo.delete_many({'_id': {'$in': ids}}, session=session)
         await self.repo.extra_data_repository.pull_all_minions_entries(ids, session=session)
         await self.repo.delete_task_and_policy_links(ids, session=session)
-        await self.presence.forget(list(ids), [(row.master, row.minion_id) for row in minions], session)
+        await self.presence.forget(list(ids), session)
         return deleted
 
+    @override
+    async def delete(
+        self, query: dict[str, Any] | PyObjectId, *, session: MongoAsyncClientSession | None = None
+    ) -> int:
+        return await self._delete(query, session, single=True)
+
+    @override
+    async def delete_many(self, query: dict[str, Any], *, session: MongoAsyncClientSession | None = None) -> int:
+        return await self._delete(query, session, single=False)
+
     async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
+        return await self.delete_many({'_id': {'$in': minion_ids}})
+
+    async def _delete(
+        self, query: dict[str, Any] | PyObjectId, session: MongoAsyncClientSession | None, *, single: bool
+    ) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
 
-        async with get_mongo_session_with_transaction() as session:
-            query = {'_id': {'$in': minion_ids}}
-            minions = await self.get_list(query, session=session, projection_model=MinionTgtOnlySchema)
-            deleted_count = await self._delete_records(minions, session)
+        outer = get_managed_transaction(session)
+        async with get_mongo_session_with_transaction(session) as current:
+            if single:
+                minions = [await self.get(query, session=current, projection_model=MinionTgtOnlySchema)]
+            else:
+                minions = await self.get_list(query, session=current, projection_model=MinionTgtOnlySchema)
+            if not minions:
+                return 0
+            deleted_count = await self._delete_records([row.id for row in minions], current)
 
-        for minion in minions:
-            await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore
+        async def delete_keys() -> None:
+            for minion in minions:
+                await delete_minion_salt_keys_task.kiq(minion_id=minion.minion_id, master_id=minion.master)  # type: ignore
 
+        if outer:
+            outer.on_commit(delete_keys)
+        else:
+            await delete_keys()
         return deleted_count
 
     async def update_never_active(
@@ -143,9 +165,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             raise MinionMergeIntoItselfException()
 
         await self.get_in_collection(target_id, collection, projection_model=EmptyModel, session=session)
-        source_minion = await self.get_in_collection(
-            source_id, collection, projection_model=MinionTgtOnlySchema, session=session
-        )
+        await self.get_in_collection(source_id, collection, projection_model=EmptyModel, session=session)
         if not await self.repo.count({'$and': [{'_id': source_id}, get_never_active_query()]}, session=session):
             raise MinionHasBeenActiveException()
 
@@ -204,7 +224,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
                 source_id, target_id, excluded_categories=sorted(dropped), session=session
             )
 
-        await self._delete_records([source_minion], session)
+        await self._delete_records([source_id], session)
 
     @overload
     async def get_by_master_and_id(self, master: str, minion_id: str) -> MinionModel: ...
@@ -275,39 +295,22 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         return await self.repo.get_targeting_masters(query=await self.repo.__prepare_query__(query), sort=sort)
 
     async def process_presence(
-        self,
-        master_id: str,
-        minions: list[str],
-        *,
-        stamp: datetime | None = None,
-        full: bool = False,
-        lost: list[str] | None = None,
-        response: bool = False,
+        self, master_id: str, minions: list[str], *, stamp: datetime | None = None, full: bool = False
     ) -> None:
-        if stamp is not None:
-            await self.presence.observe(master_id, stamp, minions, full=full, lost=lost, response=response)
-            return
-        await self.bulk_update(
-            query={'master': master_id, 'minion_id': {'$in': minions}},
-            data={'last_activity': utc_now()},
-        )
+        await self.presence.observe(master_id, stamp or utc_now(), minions, full=full)
 
     async def create_missing(
-        self, master_id: str, minion_ids: list[str], *, stamp: datetime | None = None
+        self, master_id: str, minion_ids: list[str], *, require_accepted: bool = False
     ) -> tuple[list[str], list[str]]:
+        if require_accepted and not await self.presence.masters.accepted(master_id):
+            return [], []
         minions = await self.get_list(
             {'master': master_id, 'minion_id': {'$in': minion_ids}}, projection_model=MinionForGrainsRequestSchema
         )
 
         existing_ids = {minion.minion_id for minion in minions}
-        existing_ids_needing_grains = [minion.minion_id for minion in minions if minion.needs_grains(stamp)]
+        existing_ids_needing_grains = [minion.minion_id for minion in minions if minion.needs_grains()]
         created_ids = [name for name in dict.fromkeys(minion_ids) if name not in existing_ids]
-        if stamp and (created_ids or existing_ids_needing_grains):
-            if not await self.presence.masters.exists(observation_query(master_id, stamp)):
-                return [], []
-        if created_ids and stamp:
-            # A delayed message must not recreate a removed minion and seed it with old activity.
-            created_ids = await self.presence.signals.eligible(master_id, created_ids, stamp)
         if not created_ids:
             return [], existing_ids_needing_grains
 
@@ -315,7 +318,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             MinionCreateSchema(minion_id=name, master=master_id, grains=GrainsSchema()) for name in created_ids
         ]
         try:
-            await self.repo.create_many(minions_to_create, ordered=False, registration=stamp)
+            await self.repo.create_many(minions_to_create, ordered=False)
         except BulkWriteError as e:
             for error in e.details['writeErrors']:
                 if error['code'] != DUPLICATE_KEY_ERROR_CODE:
@@ -326,15 +329,15 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         return created_ids, existing_ids_needing_grains
 
     async def process_grains(
-        self, master_id: str, minion_id: str, grains: dict[str, Any], *, stamp: datetime | None = None
+        self, master_id: str, minion_id: str, grains: dict[str, Any], *, registered: bool = False
     ) -> None:
         # Salt reports a flag when no gateway address is available. Keep the raw job return intact.
         if isinstance(grains.get('ip4_gw'), bool):
             grains = {**grains, 'ip4_gw': None}
         validated = GrainsSchema.model_validate(grains).model_dump(by_alias=True)
-        if stamp is not None:
-            # Job returns use create_missing and record presence separately at the Salt timestamp.
-            await self.repo.update_registered_grains(master_id, minion_id, validated, stamp=stamp)
+        if registered:
+            if await self.presence.masters.accepted(master_id):
+                await self.repo.update_registered_grains(master_id, minion_id, validated)
             return
         try:
             await self.update(

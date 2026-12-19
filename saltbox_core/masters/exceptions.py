@@ -25,7 +25,7 @@ class TimeoutResponseToMasterException(MasterServiceException):
 
 class ConfigurationConflictException(MasterServiceException):
     status_code = status.HTTP_409_CONFLICT
-    detail = 'Configuration changed. Refresh and retry.'
+    detail = 'Configuration editor is busy or the session has expired.'
 
 
 class InvalidConfigurationException(MasterServiceException):

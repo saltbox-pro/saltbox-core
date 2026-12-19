@@ -12,7 +12,6 @@ ACTIVE_DT = datetime(2026, 1, 1)
 
 @pytest.fixture
 def master_repo(mocked_db, mocker):
-    mocker.patch('saltbox_core.minion_collections.utils.activity_filter.get_minion_active_dt', return_value=ACTIVE_DT)
 
     return MasterRepository(mocked_db)
 
@@ -41,7 +40,7 @@ async def test_minions_activity_group_counts(master_repo, mocked_db):
             {'minion_id': 'missing'},
             {'minion_id': 'none', 'last_activity': None},
             {'minion_id': 'old', 'last_activity': ACTIVE_DT - timedelta(minutes=1)},
-            {'minion_id': 'recent', 'last_activity': ACTIVE_DT},
+            {'minion_id': 'recent', 'presence_status': 'online', 'last_activity': ACTIVE_DT},
         ]
     )
 

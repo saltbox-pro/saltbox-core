@@ -25,29 +25,7 @@ GROUP_LOOKUP_PROJECT = [
             'not_active_minions_count': {
                 '$sum': {
                     '$cond': [
-                        {
-                            '$cond': [
-                                {'$eq': [{'$ifNull': ['$presence_status', None]}, None]},
-                                {'$or': [NEVER_ACTIVE, {'$lt': ['$last_activity', ACTIVE_DT]}]},
-                                {
-                                    '$or': [
-                                        {'$ne': ['$presence_status', 'online']},
-                                        {
-                                            '$and': [
-                                                {'$ne': [{'$ifNull': ['$presence_expires', None]}, None]},
-                                                {'$lte': ['$presence_expires', ACTIVE_DT]},
-                                            ]
-                                        },
-                                        {
-                                            '$and': [
-                                                {'$ne': [{'$ifNull': ['$presence_lost', None]}, None]},
-                                                {'$lte': ['$presence_lost', ACTIVE_DT - timedelta(seconds=15)]},
-                                            ]
-                                        },
-                                    ]
-                                },
-                            ]
-                        },
+                        {'$ne': [{'$ifNull': ['$presence_status', 'unknown']}, 'online']},
                         1,
                         0,
                     ]
@@ -83,8 +61,6 @@ def minion_repo(mocked_db):
 
 @pytest.fixture
 def minion_service(minion_repo, mocker):
-    mocker.patch('saltbox_core.minion_collections.utils.activity_filter.get_minion_active_dt', return_value=ACTIVE_DT)
-    mocker.patch('saltbox_core.minion_collections.utils.activity_filter.utc_now', return_value=ACTIVE_DT)
     mocker.patch.object(minion_repo, 'aggregate', mocker.AsyncMock(return_value=[]))
 
     return get_minion_service(minion_repo)
@@ -124,8 +100,13 @@ async def test_activity_counts_per_master(minion_service):
             {'minion_id': 'missing', 'master': 'm1'},
             {'minion_id': 'none', 'master': 'm1', 'last_activity': None},
             {'minion_id': 'old', 'master': 'm1', 'last_activity': ACTIVE_DT - timedelta(minutes=1)},
-            {'minion_id': 'recent', 'master': 'm1', 'last_activity': ACTIVE_DT},
-            {'minion_id': 'recent', 'master': 'm2', 'last_activity': ACTIVE_DT + timedelta(minutes=1)},
+            {'minion_id': 'recent', 'presence_status': 'online', 'master': 'm1', 'last_activity': ACTIVE_DT},
+            {
+                'minion_id': 'recent',
+                'presence_status': 'online',
+                'master': 'm2',
+                'last_activity': ACTIVE_DT + timedelta(minutes=1),
+            },
         ]
     )
 

@@ -1,4 +1,5 @@
 import json
+from datetime import datetime
 
 from redis import asyncio as aioredis
 
@@ -28,6 +29,7 @@ from saltbox_core.task_templates.services.template import get_task_tpl_service
 from saltbox_sdk.db.mongo.config import get_mongo_db
 from saltbox_sdk.db.redis.config import get_redis_now
 from saltbox_sdk.event_bus.faststream_app import get_faststream_broker
+from saltbox_sdk.utilities.helpers import utc_now
 
 
 class SaltEventsHandler:
@@ -96,35 +98,50 @@ class SaltEventsHandler:
         ]
 
     async def push_failed_event(self, master_id: str, tag: str, data: dict, retries: int) -> None:
+        if tag in {'salt/presence/change', 'salt/presence/present'}:
+            return
         retries += 1
 
         if retries >= SETTINGS.salt_buffer_manager_event_process_retries:
             logger.error('Dropped event %s from %s after %s attempts', tag, master_id, retries)
-            if tag in {'salt/presence/present', 'salt/presence/change'}:
-                # Retry only the gap marker, never the already exhausted Salt event.
-                from saltbox_core.monitoring.tiq_tasks import mark_presence_gap
-
-                full = tag == 'salt/presence/present'
-                marker = {'_stamp': data.get('_stamp')}
-                if not full:
-                    marker.update(new=data.get('new'), lost=data.get('lost'))
-                await mark_presence_gap.kiq(master_id, marker, full)
         else:
             await self.redis.rpush(
                 self.BUFFER_LIST_PATTERN.format(master_id=master_id),
                 json.dumps({'master_id': master_id, 'tag': tag, 'data': data, 'retries': retries}),
             )
 
-    async def process_event(self, master_id: str, tag: str, data: dict, retries: int) -> None:
+    async def process_buffered(self, master: str, raw: bytes) -> None:
+        received = utc_now()
+        try:
+            event = json.loads(raw)
+            if event['master_id'] != master or not isinstance(event['data'], dict):
+                return
+            tag = event['tag']
+            retries = event.get('retries', 0)
+            if not isinstance(tag, str) or not isinstance(retries, int):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            logger.warning('Invalid queued event for %s', master)
+            return
+        await self.process_event(master, tag, event['data'], retries, observed_at=None if retries else received)
+
+    async def process_event(
+        self, master_id: str, tag: str, data: dict, retries: int, *, observed_at: datetime | None = None
+    ) -> None:
+        if tag == 'salt/presence/change' or (tag == 'salt/presence/present' and observed_at is None):
+            return
         logger.debug('Processing salt event for master "%s" with tag "%s"', master_id, tag)
 
         for handler in self.salt_handlers:
             try:
-                await handler.handle(master_id=master_id, tag=tag, data=data)
+                await handler.handle(master_id=master_id, tag=tag, data={**data, '_observed_at': observed_at})
             except StopProcessing:
                 break
             except Exception as e:
-                logger.debug('Process salt event failed: %s', e)
+                if tag == 'salt/presence/present':
+                    logger.error('Failed to process %s from %s: %s', tag, master_id, type(e).__name__)
+                    return
+                logger.warning('Failed to process %s from %s: %s', tag, master_id, type(e).__name__)
                 await self.push_failed_event(master_id=master_id, tag=tag, data=data, retries=retries)
                 break
 

@@ -22,7 +22,6 @@ class SaltMessageMetricMessageHandler(BaseMessageHandler):
         re.compile(r'^minion_start$'): 'salt/minion/start',
         re.compile(r'^salt/auth$'): 'salt/auth',
         re.compile(r'^salt/presence/present$'): 'salt/presence',
-        re.compile(r'^salt/presence/change$'): 'salt/presence',
     }
     OTHER_TAG_NAME = 'other'
     tag_patterns: ClassVar[list[re.Pattern[str]]] = list(AVAILABLE_TAG_PATTERNS_TO_TAG_NAME.keys())

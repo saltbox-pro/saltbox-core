@@ -19,6 +19,7 @@ from saltbox_core.jobs.repositories.job_return_repository import JobReturnReposi
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.jobs.services.job_services import JobService, get_job_service
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
+from saltbox_core.masters.services.configuration_audit import audit_lifespan
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository, get_collection_repository
 from saltbox_core.minion_collections.repositories.extra_data import get_extra_data_repository
@@ -117,7 +118,8 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     context.set_global('collection_service', collection_service)
 
     try:
-        yield
+        async with audit_lifespan():
+            yield
     finally:
         await reset_mongo_client()
 

@@ -8,7 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [x.x.x] - YYYY-MM-DD
 
 ### Added
-- Keep the latest confirmed configuration and a revision history for each accepted controller.
+- Store the latest confirmed configuration for each accepted controller.
+  Send audit events when settings are saved, external changes are detected,
+  or an attempt to apply settings completes.
 - Add client collection trees, optional availability filtering, and per-node availability flags.
 - Reuse bounded parent results when synchronizing collection trees from roots to leaves.
 - Synchronize collections without activity dependencies every configurable number of dispatcher iterations.

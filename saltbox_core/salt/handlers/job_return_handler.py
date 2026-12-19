@@ -23,7 +23,7 @@ from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import Source
 from saltbox_sdk.event_bus.utils import send_message
 from saltbox_sdk.exceptions import ObjectNotFoundException
-from saltbox_sdk.utilities.helpers import format_iso8601_z, make_aware
+from saltbox_sdk.utilities.helpers import format_iso8601_z, make_aware, utc_now
 
 
 class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSchema]):
@@ -127,9 +127,11 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
 
         await self._refresh_broken_pillar(master_id=master_id, mid=mid, return_data=return_data)
 
-        if data['stamp'] is not None:
+        if data.get('_observed_at', True) is not None:
             try:
-                await self.minion_service.process_presence(master_id, [mid], stamp=data['stamp'], response=True)
+                await self.minion_service.process_presence(
+                    master_id, [mid], stamp=data.get('_observed_at') or utc_now()
+                )
             except Exception:
                 # Do not replay an already processed job when only monitoring failed.
                 logger.exception('Could not record presence for job %s on controller %s', jid, master_id)
@@ -140,7 +142,7 @@ class JobReturnMessageHandler(BaseJobMessageHandler[JobForJobReturnSaltHandlerSc
                 and isinstance(return_data, dict)
                 and return_data
             ):
-                await self.minion_service.process_grains(master_id, mid, return_data, stamp=data['stamp'])
+                await self.minion_service.process_grains(master_id, mid, return_data, registered=True)
 
         await self._process_return(job_return=job_return, is_new_return=is_new_return)
         raise StopProcessing()

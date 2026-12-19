@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import pytest
 
@@ -108,9 +108,8 @@ async def _merge(minion_service, source_id, target_id, collection, extra_data_st
     )
 
 
-async def test_merge_blocks_late_registration_but_accepts_new_event(minion_service, collection, mocked_db, mocker):
+async def test_delayed_event_registers_new_client_after_merge(minion_service, collection, mocked_db):
     now = datetime.now(UTC)
-    mocker.patch('saltbox_core.monitoring.presence_repository.utc_now', return_value=now)
     await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
     source_id = await _create_minion(mocked_db, 'phantom')
     target_id = await _create_minion(mocked_db, 'real', last_activity=now)
@@ -123,12 +122,12 @@ async def test_merge_blocks_late_registration_but_accepts_new_event(minion_servi
         MinionMergeConflictStrategy.ERROR,
     )
 
-    late = await minion_service.create_missing('master1', ['phantom'], stamp=now - timedelta(seconds=1))
-    assert late == ([], [])
     assert mocked_db['minions'].collection.distinct('_id') == [target_id]
-    fresh = await minion_service.create_missing('master1', ['phantom'], stamp=now + timedelta(seconds=1))
-    assert fresh == (['phantom'], [])
-    assert mocked_db['minions'].collection.find_one({'minion_id': 'phantom'})['_id'] != source_id
+    late = await minion_service.create_missing('master1', ['phantom'], require_accepted=True)
+    assert late == (['phantom'], [])
+    new_id = mocked_db['minions'].collection.find_one({'minion_id': 'phantom'})['_id']
+    assert new_id not in (source_id, target_id)
+    assert mocked_db['minions'].collection.find_one({'minion_id': 'real'})['_id'] == target_id
 
 
 async def test_merge_appends_source_items(minion_service, collection, mocked_db, single_item_category):

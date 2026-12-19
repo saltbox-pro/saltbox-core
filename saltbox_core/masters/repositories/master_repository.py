@@ -8,11 +8,11 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.operations import _IndexKeyHint
 
-from saltbox_core.masters.repositories.configuration import MasterConfigurationRepository
-from saltbox_core.masters.schemas.master_schemas import MasterModel
-from saltbox_core.minion_collections.utils.activity_filter import get_never_active_condition, get_not_active_condition
-from saltbox_core.monitoring.periods import utc
-from saltbox_core.monitoring.timing import LEASE
+from saltbox_core.masters.schemas.master_schemas import MasterMasterIdOnlySchema, MasterModel
+from saltbox_core.minion_collections.utils.activity_filter import (
+    get_never_active_condition,
+    get_not_active_condition,
+)
 from saltbox_sdk.db.mongo.aggregations import (
     AbstractAggregationStage,
     AddFieldsAggregationStage,
@@ -37,8 +37,6 @@ class MinionsActivityGroupStage(AbstractAggregationStage):
         }
 
 
-PRESENCE_MODE_KEYS = ('transport', 'presence_events', 'minion_data_cache')
-
 MINIONS_STATS_STAGES: list[AbstractAggregationStage] = [
     LookupAggregationStage(
         from_collection='minions',
@@ -51,103 +49,29 @@ MINIONS_STATS_STAGES: list[AbstractAggregationStage] = [
 ]
 
 
-def observation_query(name: str, at: datetime) -> dict[str, Any]:
-    return {'master_id': name, 'status': 'accepted', '$or': [{'created': None}, {'created': {'$lte': at}}]}
-
-
-def due_query(now: datetime) -> dict[str, Any]:
-    return {
-        'status': 'accepted',
-        '$and': [
-            {'$or': [{'ping_started': None}, {'ping_started': {'$lte': now - LEASE}}]},
-            {
-                '$or': [
-                    {'ping_retry': {'$lte': now}},
-                    {'ping_retry': None, 'ping_due': None},
-                    {'ping_due': {'$lte': now}},
-                    {'ping_started': {'$lte': now - LEASE}},
-                ]
-            },
-        ],
-    }
-
-
 class MasterRepository(BaseMongoRepository[MasterModel]):
-    async def ping_targets(self, due_at: datetime | None = None) -> list[str]:
-        query = due_query(due_at) if due_at else {'status': 'accepted'}
-        return [row['master_id'] async for row in self.collection.find(query, {'master_id': 1})]
+    async def ping_targets(self) -> list[str]:
+        return [
+            row.master_id
+            async for row in self.iter_list({'status': 'accepted'}, projection_model=MasterMasterIdOnlySchema)
+        ]
 
-    async def claim_ping(self, name: str, started: datetime, token: str, *, manual: bool) -> dict[str, Any] | None:
-        query: dict[str, Any] = due_query(started)
-        if manual:
-            query = {'status': 'accepted', '$or': [{'ping_started': None}, {'ping_started': {'$lte': started - LEASE}}]}
-        query['master_id'] = name
-        previous: dict[str, Any] | None = await self.collection.find_one_and_update(
-            query,
-            {'$set': {'ping_started': started, 'ping_token': token}},
-            projection={'availability': 1, 'ping_due': 1, 'ping_started': 1, 'ping_retry': 1, 'ping_failed': 1},
+    async def accepted(self, name: str, session: AsyncClientSession | None = None) -> dict[str, Any] | None:
+        return await self.collection.find_one(
+            {'master_id': name, 'status': 'accepted'},
+            {'availability': 1, 'availability_checked_at': 1},
+            session=session,
         )
-        return previous
 
-    async def complete_ping(
-        self, oid: ObjectId, token: str, fields: dict[str, Any], session: AsyncClientSession
+    async def set_availability(
+        self, oid: ObjectId, status: str, checked_at: datetime | None, session: AsyncClientSession
     ) -> bool:
         updated = await self.collection.update_one(
-            {'_id': oid, 'status': 'accepted', 'ping_token': token},
-            {'$set': fields},
+            {'_id': oid, 'status': 'accepted'},
+            {'$set': {'availability': status, 'availability_checked_at': checked_at}},
             session=session,
         )
         return bool(updated.matched_count)
-
-    async def ping_deadlines(
-        self, query: ObjectId | dict[str, Any], *, session: AsyncClientSession | None = None
-    ) -> dict[str, Any]:
-        where = query if isinstance(query, dict) else {'_id': query}
-        return (
-            await self.collection.find_one(where, {'ping_started': 1, 'ping_due': 1, 'ping_retry': 1}, session=session)
-            or {}
-        )
-
-    async def observation_source(
-        self, name: str, at: datetime, session: AsyncClientSession
-    ) -> tuple[ObjectId, dict[str, Any]] | None:
-        eligible = [{'applied_at': {'$lte': at}}, {'saved_at': {'$lte': at}}]
-        fields = {f'snapshot.running.salt.{key}': 1 for key in (*PRESENCE_MODE_KEYS, 'loop_interval')}
-        lookup = LookupAggregationStage(
-            from_collection=MasterConfigurationRepository.Meta.collection_name,
-            local_field='_id',
-            foreign_field='controller_id',
-            pipeline=[
-                {'$match': {'$or': eligible}},
-                {'$sort': {'revision': -1}},
-                {'$limit': 2},
-                {'$project': {'applied_at': 1, **fields}},
-            ],
-            as_field='versions',
-        )
-        pipeline: list[dict[str, Any]] = [
-            {'$match': observation_query(name, at)},
-            {'$project': {'configuration.confirmed_at': 1}},
-            lookup.render_stage(),
-        ]
-        rows = await (await self.collection.aggregate(pipeline, session=session)).to_list()
-        if not rows:
-            return None
-        master = rows[0]
-        versions = master['versions']
-        if not versions or not (master.get('configuration') or {}).get('confirmed_at'):
-            return master['_id'], {}
-        current = versions[0]
-        options = current['snapshot']['running']['salt']
-        if current.get('applied_at') and utc(current['applied_at']) > at:
-            # Confirmation replaced the running values in this version. Never
-            # extend an old TCP session across an uncertain transport change.
-            previous = versions[1]['snapshot']['running']['salt'] if len(versions) > 1 else {}
-            options = previous if all(previous.get(k) == options.get(k) for k in PRESENCE_MODE_KEYS) else {}
-        return master['_id'], options
-
-    async def record_presence_time(self, oid: ObjectId, at: datetime, session: AsyncClientSession) -> None:
-        await self.collection.update_one({'_id': oid}, {'$max': {'last_presence_at': at}}, session=session)
 
     class Meta:
         collection_name = 'master'

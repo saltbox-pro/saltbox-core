@@ -22,7 +22,8 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
-from saltbox_core.monitoring.periods import History, Window, history_window
+from saltbox_core.monitoring.deps import history_window
+from saltbox_core.monitoring.periods import History, HistoryWindowSchema
 from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
@@ -182,7 +183,7 @@ async def minion_retrieve(
 async def minion_activity_periods(
     collection_slug: str,
     mid: PyObjectId,
-    window: Annotated[Window, Depends(history_window)],
+    window: Annotated[HistoryWindowSchema, Depends(history_window)],
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> History:

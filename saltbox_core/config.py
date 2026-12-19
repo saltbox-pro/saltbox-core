@@ -132,12 +132,6 @@ class Settings(BaseSettings):
     master_ping_interval: int = Field(default=60, gt=0, description='Seconds between controller availability checks')
 
     # MINIONS
-    minion_inactive_period: int = Field(
-        ge=0,
-        default=90,
-        description='Number of seconds since the last minion activity after which it is considered inactive',
-    )
-
     # TASKS
     tasks_job_create_cooldown: int = Field(
         default=5, description='Number of seconds to wait from tasks job creation to new job'
@@ -185,7 +179,7 @@ class Settings(BaseSettings):
 
     # SALT BUFFER
     salt_buffer_manager_timeout: float = Field(default=0.1, description='Buffer manager timeout in seconds')
-    salt_buffer_manager_batch_size: int = Field(default=100, description='Buffer manager batch size in bytes')
+    salt_buffer_manager_batch_size: int = Field(default=100, description='Maximum events per Salt task')
     salt_buffer_manager_event_process_retries: int = Field(
         default=3, description='Number of retries to process buffer manager event'
     )
