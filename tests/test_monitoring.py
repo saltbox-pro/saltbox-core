@@ -117,31 +117,29 @@ async def test_same_millisecond_and_rejection(database, monitor):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('second,expected', [('timeout', 'unavailable'), ('succeed', 'available')])
-async def test_one_task_two_pings(database, monitor, mocker, second, expected):
+@pytest.mark.parametrize('result,expected', [('timeout', 'unavailable'), ('succeed', 'available')])
+async def test_one_ping_per_check(database, monitor, mocker, result, expected):
     await database.master.insert_one({'master_id': 'a', 'status': 'accepted', 'availability': 'available'})
     await database.minions.insert_one({'master': 'a', 'minion_id': 'pc'})
     await database.minions.insert_one({'master': 'a', 'minion_id': 'responding'})
     await monitor.observe('a', START, ['pc', 'responding'])
-    await monitor.observe('a', at(70), ['responding'])
+    await monitor.observe('a', at(62), ['responding'])
     redis = mocker.AsyncMock()
     redis.keys.return_value = [b'lock:salt-buffer:member:current:one']
     mocker.patch.object(controllers, 'get_redis_now', return_value=redis)
     lock = mocker.AsyncMock()
     mocker.patch.object(controllers.AsyncRedisLockFactory, 'create', return_value=lock)
-    mocker.patch.object(controllers, 'utc_now', side_effect=[at(60), at(80)])
-    ping = mocker.patch.object(controllers, 'ping', side_effect=['timeout', second])
-    sleep = mocker.patch.object(controllers.asyncio, 'sleep')
-    assert await controllers.check_one(monitor.masters, monitor, 'a') == second
-    sleep.assert_awaited_once_with(10)
-    assert ping.await_count == 2
+    mocker.patch.object(controllers, 'utc_now', side_effect=[at(60), at(65)])
+    ping = mocker.patch.object(controllers, 'ping', return_value=result)
+    assert await controllers.check_one(monitor.masters, monitor, 'a') == result
+    ping.assert_awaited_once_with('a')
     row = await database.master.find_one({})
     assert row['availability'] == expected
-    assert row['availability_checked_at'].replace(tzinfo=UTC) == at(80)
+    assert row['availability_checked_at'].replace(tzinfo=UTC) == at(65)
     assert not any(key.startswith('ping_') for key in row)
     client = await database.minions.find_one({'minion_id': 'pc'})
     assert (await database.minions.find_one({'minion_id': 'responding'}))['presence_status'] == 'online'
-    if second == 'timeout':
+    if result == 'timeout':
         assert client['presence_status'] == 'unknown'
         assert (await database['availability_periods'].find_one({'kind': 'master'}))['started_at'].replace(
             tzinfo=UTC
@@ -150,7 +148,7 @@ async def test_one_task_two_pings(database, monitor, mocker, second, expected):
         assert client['presence_status'] == 'online'
     lock.acquire.return_value = False
     assert await controllers.check_one(monitor.masters, monitor, 'a') == 'pending'
-    assert ping.await_count == 2
+    ping.assert_awaited_once_with('a')
 
 
 @pytest.mark.asyncio

@@ -2,15 +2,13 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 
-from redis.asyncio.lock import Lock
-
 from saltbox_bridge_messages import CoreEmptyMessage
 from saltbox_core.config import logger
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
 from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.monitoring.schemas.periods import State
 from saltbox_core.monitoring.services.presence import PresenceService
-from saltbox_core.monitoring.utils.timing import PING_TIMEOUT, RETRY_DELAY
+from saltbox_core.monitoring.utils.timing import PING_TIMEOUT
 from saltbox_core.utilities.redis_locker import AsyncRedisLockFactory
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.db.redis.config import get_redis_now
@@ -35,16 +33,6 @@ async def ping(name: str) -> str:
     return 'succeed' if response.get('status') == 'succeed' else 'error'
 
 
-async def ping_with_retry(repo: MasterRepository, name: str, lock: Lock) -> str:
-    result = await ping(name)
-    if result == 'succeed':
-        return result
-    await asyncio.sleep(RETRY_DELAY)
-    if not await lock.owned() or not await repo.get_accepted(name):
-        return 'unknown'
-    return await ping(name)
-
-
 type OnConnect = Callable[[str, datetime | None], Awaitable[None]]
 
 
@@ -67,7 +55,7 @@ async def check_one(
         if not row:
             return 'unknown'
         started = utc_now()
-        result = await ping_with_retry(repo, name, lock)
+        result = await ping(name)
         checked_at = utc_now()
         states: dict[str, State] = {'succeed': 'available', 'unknown': 'unknown'}
         status = states.get(result, 'unavailable')

@@ -60,7 +60,7 @@ class PresenceService:
 
     async def pause_observations(self, name: str, at: datetime, session: AsyncClientSession) -> None:
         query = {'master': name, 'presence_status': {'$in': ['online', 'offline']}}
-        # A client can answer while the controller ping is waiting for its retry.
+        # A client can answer while the controller ping is in flight.
         ids = [
             row['_id']
             async for row in self.clients.iter_observations(query, session)
