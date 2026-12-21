@@ -8,9 +8,9 @@ from saltbox_bridge_messages import CoreEmptyMessage
 from saltbox_core.config import logger
 from saltbox_core.masters.exceptions import TimeoutResponseToMasterException
 from saltbox_core.masters.repositories.master_repository import MasterRepository
-from saltbox_core.monitoring.periods import State
-from saltbox_core.monitoring.presence import PresenceService
-from saltbox_core.monitoring.timing import PING_TIMEOUT, RETRY_DELAY
+from saltbox_core.monitoring.schemas.periods import State
+from saltbox_core.monitoring.services.presence import PresenceService
+from saltbox_core.monitoring.utils.timing import PING_TIMEOUT, RETRY_DELAY
 from saltbox_core.utilities.redis_locker import AsyncRedisLockFactory
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
 from saltbox_sdk.db.redis.config import get_redis_now
@@ -40,7 +40,7 @@ async def ping_with_retry(repo: MasterRepository, name: str, lock: Lock) -> str:
     if result == 'succeed':
         return result
     await asyncio.sleep(RETRY_DELAY)
-    if not await lock.owned() or not await repo.accepted(name):
+    if not await lock.owned() or not await repo.get_accepted(name):
         return 'unknown'
     return await ping(name)
 
@@ -63,7 +63,7 @@ async def check_one(
     if not members or not await lock.acquire(blocking=False):
         return 'pending'
     try:
-        row = await repo.accepted(name)
+        row = await repo.get_accepted(name)
         if not row:
             return 'unknown'
         started = utc_now()

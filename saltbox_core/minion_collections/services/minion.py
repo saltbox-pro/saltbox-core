@@ -31,8 +31,8 @@ from saltbox_core.minion_collections.schemas.minion import (
 )
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
-from saltbox_core.monitoring.periods import HistoryViewSchema, HistoryWindowSchema
-from saltbox_core.monitoring.presence import PresenceService, get_presence_service
+from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema
+from saltbox_core.monitoring.services.presence import PresenceService, get_presence_service
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, get_managed_transaction, transact
@@ -80,12 +80,12 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         super().__init__(repo)
         self.presence = presence
 
-    async def activity_history(
+    async def get_activity_history(
         self, mid: PyObjectId, collection: CollectionModel, window: HistoryWindowSchema
     ) -> HistoryViewSchema:
         async def read(tx: MongoTransaction) -> HistoryViewSchema:
             await self.get_in_collection(mid, collection, projection_model=EmptyModel, session=tx.session)
-            return await self.presence.history(mid, window, tx.session)
+            return await self.presence.get_history(mid, window, tx.session)
 
         return await transact(read)
 
@@ -302,7 +302,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
     async def create_missing(
         self, master_id: str, minion_ids: list[str], *, require_accepted: bool = False
     ) -> tuple[list[str], list[str]]:
-        if require_accepted and not await self.presence.masters.accepted(master_id):
+        if require_accepted and not await self.presence.masters.get_accepted(master_id):
             return [], []
         minions = await self.get_list(
             {'master': master_id, 'minion_id': {'$in': minion_ids}}, projection_model=MinionForGrainsRequestSchema
@@ -336,7 +336,7 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
             grains = {**grains, 'ip4_gw': None}
         validated = GrainsSchema.model_validate(grains).model_dump(by_alias=True)
         if registered:
-            if await self.presence.masters.accepted(master_id):
+            if await self.presence.masters.get_accepted(master_id):
                 await self.repo.update_registered_grains(master_id, minion_id, validated)
             return
         try:

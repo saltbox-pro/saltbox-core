@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta
 
 from saltbox_core.config import SETTINGS
-from saltbox_core.monitoring.periods import utc
+from saltbox_core.monitoring.utils.periods import utc
 
 PING_TIMEOUT = 5
 RETRY_DELAY = 10

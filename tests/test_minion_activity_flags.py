@@ -93,7 +93,7 @@ async def test_process_presence_uses_backend_time(minion_repo, mocked_db, mocker
     async def transact(work):
         return await work(SimpleNamespace(session=None))
 
-    mocker.patch('saltbox_core.monitoring.presence.transact', transact)
+    mocker.patch('saltbox_core.monitoring.services.presence.transact', transact)
     await mocked_db['master'].insert_one({'master_id': 'master1', 'status': 'accepted'})
     minion_repo.collection.collection.insert_one({'minion_id': 'm1', 'master': 'master1', 'last_activity': None})
     started = utc_now().replace(microsecond=0)

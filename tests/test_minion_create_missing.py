@@ -458,7 +458,7 @@ async def test_delayed_presence_creates_new_registration_after_delete(minion_ser
     async def transact(work):
         return await work(SimpleNamespace(session=None))
 
-    mocker.patch('saltbox_core.monitoring.presence.transact', transact)
+    mocker.patch('saltbox_core.monitoring.services.presence.transact', transact)
     mocker.patch('saltbox_core.salt.tiq_tasks.delete_minion_salt_keys_task.kiq', new=mocker.AsyncMock())
     await mocked_db['master'].insert_one({'master_id': 'salt', 'status': 'accepted'})
     clients = mocked_db['minions'].collection

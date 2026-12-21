@@ -15,5 +15,5 @@ async def check_controller(name: str, service: MasterService = TaskiqDepends(get
     schedule=[{'interval': SETTINGS.master_ping_interval, 'labels': {'queue_name': queue_default.name}}],
 )
 async def dispatch_controller_checks(service: MasterService = TaskiqDepends(get_master_service)) -> None:
-    for name in await service.due_controllers():
+    for name in await service.list_due_controllers():
         await check_controller.kiq(name)

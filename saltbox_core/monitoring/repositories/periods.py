@@ -1,82 +1,19 @@
-from datetime import UTC, datetime
-from typing import Any, ClassVar, Literal
+from datetime import datetime
+from typing import Any, ClassVar
 
 from bson import ObjectId
-from pydantic import BaseModel, ConfigDict
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.operations import _IndexKeyHint
 
+from saltbox_core.monitoring.schemas.periods import (
+    AvailabilityPeriodModel,
+    HistoryViewSchema,
+    HistoryWindowSchema,
+    Kind,
+    State,
+)
+from saltbox_core.monitoring.utils.periods import timeline
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
-from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
-
-type Kind = Literal['master', 'minion']
-type State = Literal['available', 'unavailable', 'unknown', 'online', 'offline']
-
-
-def utc(value: datetime) -> datetime:
-    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
-
-
-class HistoryWindowSchema(BaseModel):
-    start: datetime
-    end: datetime
-
-
-class PeriodSchema(BaseModel):
-    model_config = ConfigDict(title='Period')
-
-    status: State
-    started_at: datetime
-    ended_at: datetime
-
-
-# Preserve the component names used by the published API.
-type Period = PeriodSchema
-
-
-class HistoryViewSchema(BaseModel):
-    model_config = ConfigDict(title='History')
-
-    start: datetime
-    end: datetime
-    periods: list[Period]
-
-
-type History = HistoryViewSchema
-
-
-class AvailabilityPeriodModel(IDMixin):
-    kind: Kind
-    subject_id: PyObjectId
-    status: State
-    started_at: datetime
-    ended_at: datetime | None
-
-
-def timeline(
-    window: HistoryWindowSchema,
-    rows: list[dict[str, Any]],
-) -> HistoryViewSchema:
-    result: list[PeriodSchema] = []
-    cursor = window.start
-
-    def append(status: State, end: datetime) -> None:
-        nonlocal cursor
-        end = min(end, window.end)
-        if end <= cursor:
-            return
-        if result and result[-1].status == status:
-            result[-1].ended_at = end
-        else:
-            result.append(PeriodSchema(status=status, started_at=cursor, ended_at=end))
-        cursor = end
-
-    for row in rows:
-        append('unknown', utc(row['started_at']))
-        end = row['ended_at'] or window.end
-        append(row['status'], utc(end))
-    append('unknown', window.end)
-    return HistoryViewSchema(start=window.start, end=window.end, periods=result)
 
 
 class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
@@ -98,11 +35,11 @@ class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
             return
         current = {'kind': kind, 'subject_id': {'$in': ids}, 'ended_at': None}
         # BSON dates have millisecond precision. Do not retain zero-length transitions.
-        await self.collection.delete_many({**current, 'started_at': {'$gte': at}}, session=session)
+        await self.delete_many({**current, 'started_at': {'$gte': at}}, session=session)
         await self.collection.update_many(current, {'$set': {'ended_at': at}}, session=session)
         # Gaps encode unknown, including the time before monitoring began.
         if state != 'unknown':
-            await self.collection.insert_many(
+            await self.bulk_create(
                 [
                     {
                         'kind': kind,
@@ -116,7 +53,7 @@ class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
                 session=session,
             )
 
-    async def history(
+    async def get_history(
         self,
         kind: Kind,
         oid: ObjectId,

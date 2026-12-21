@@ -4,7 +4,8 @@ from typing import Annotated
 from fastapi import Query
 from pydantic import AwareDatetime
 
-from saltbox_core.monitoring.periods import HistoryWindowSchema, utc
+from saltbox_core.monitoring.schemas.periods import HistoryWindowSchema
+from saltbox_core.monitoring.utils.periods import utc
 from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.utilities.helpers import utc_now
 

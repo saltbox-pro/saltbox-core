@@ -13,7 +13,7 @@ from saltbox_core.masters.schemas.master_schemas import (
 )
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.monitoring.deps import history_window
-from saltbox_core.monitoring.periods import History, HistoryWindowSchema
+from saltbox_core.monitoring.schemas.periods import History, HistoryWindowSchema
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
@@ -62,7 +62,7 @@ async def master_availability_periods(
     window: Annotated[HistoryWindowSchema, Depends(history_window)],
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> History:
-    return await master_service.availability_history(master_id, window)
+    return await master_service.get_availability_history(master_id, window)
 
 
 @router.get(

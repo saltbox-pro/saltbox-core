@@ -15,7 +15,7 @@ class PresenceRepository(BaseMongoRepository[IDMixin]):
     class Meta(BaseMongoRepository.Meta):
         collection_name = 'minions'
 
-    def observations(self, query: dict[str, Any], session: AsyncClientSession) -> AsyncCursor:
+    def iter_observations(self, query: dict[str, Any], session: AsyncClientSession) -> AsyncCursor:
         return self.collection.find(
             query, {'_id': 1, 'minion_id': 1, 'last_activity': 1, 'presence_status': 1}, session=session
         )

@@ -56,7 +56,7 @@ class MasterRepository(BaseMongoRepository[MasterModel]):
             async for row in self.iter_list({'status': 'accepted'}, projection_model=MasterMasterIdOnlySchema)
         ]
 
-    async def accepted(self, name: str, session: AsyncClientSession | None = None) -> dict[str, Any] | None:
+    async def get_accepted(self, name: str, session: AsyncClientSession | None = None) -> dict[str, Any] | None:
         return await self.collection.find_one(
             {'master_id': name, 'status': 'accepted'},
             {'availability': 1, 'availability_checked_at': 1},
