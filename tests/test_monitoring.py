@@ -1,3 +1,4 @@
+import json
 import os
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from bson import ObjectId
+from fastapi import BackgroundTasks, FastAPI
 from pymongo import AsyncMongoClient
 from pymongo.errors import BulkWriteError
 
@@ -152,6 +154,40 @@ async def test_one_ping_per_check(database, monitor, mocker, result, expected):
 
 
 @pytest.mark.asyncio
+async def test_manual_ping_returns_before_refresh(database, monitor, mocker):
+    from saltbox_core.masters.routers.system_route import router
+
+    await database.master.insert_one(
+        {'master_id': 'a', 'status': 'accepted', 'availability': 'unavailable', 'availability_checked_at': START}
+    )
+    await database.master.insert_one({'master_id': 'b', 'status': 'accepted', 'availability': 'available'})
+    service = master_service.get_master_service(monitor.masters)
+    redis = mocker.AsyncMock()
+    redis.keys.return_value = [b'lock:salt-buffer:member:current:one']
+    mocker.patch.object(controllers, 'get_redis_now', return_value=redis)
+    mocker.patch.object(controllers.AsyncRedisLockFactory, 'create', side_effect=lambda _: mocker.AsyncMock())
+    ping = mocker.patch.object(controllers, 'ping', side_effect={'a': 'succeed', 'b': 'timeout'}.__getitem__)
+    events = []
+
+    async def connected(name, last_check):
+        events.append(('refresh', name, last_check.replace(tzinfo=UTC)))
+
+    async def send(message):
+        if message['type'] == 'http.response.body':
+            events.append(('response', json.loads(message['body'])))
+
+    mocker.patch.object(service, 'on_connect', connected)
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[master_service.get_master_service] = lambda: service
+    scope = {'type': 'http', 'method': 'POST', 'path': '/system/ping-masters', 'headers': [], 'query_string': b''}
+    await app(scope, mocker.AsyncMock(), send)
+
+    assert ping.await_count == 2
+    assert events == [('response', {'a': 'succeed', 'b': 'timeout'}), ('refresh', 'a', START)]
+
+
+@pytest.mark.asyncio
 async def test_recovery_closes_only_open_periods(database, monitor, mocker):
     await database.master.insert_one(
         {'master_id': 'a', 'status': 'accepted', 'availability': 'available', 'availability_checked_at': START}
@@ -192,7 +228,9 @@ async def test_ping_before_recovery_preserves_both_gaps(database, monitor, mocke
     ping = mocker.patch.object(controllers, 'ping', return_value='succeed')
 
     assert await service.ping_due('a') == 'pending'
-    assert await service.ping_accepted() == {'a': 'pending'}
+    background = BackgroundTasks()
+    assert await service.ping_accepted(background) == {'a': 'pending'}
+    assert not background.tasks
     ping.assert_not_awaited()
 
     # A reply from a manager generation that stopped mid-check is stale too.

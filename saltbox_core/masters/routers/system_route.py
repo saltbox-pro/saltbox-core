@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Query, status
 from fastapi.responses import PlainTextResponse
 from redis.asyncio import Redis
 
@@ -141,6 +141,7 @@ async def burst_jobs_test_get(
 
 @router.post('/ping-masters')
 async def ping_master(
+    background: BackgroundTasks,
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> dict[str, str]:
-    return await master_service.ping_accepted()
+    return await master_service.ping_accepted(background)

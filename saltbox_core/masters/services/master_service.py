@@ -1,8 +1,9 @@
+import asyncio
 from datetime import datetime
 from functools import partial
 from typing import Annotated, Any, override
 
-from fastapi import Depends
+from fastapi import BackgroundTasks, Depends
 from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsyncClientSession
 from redis.asyncio.lock import Lock
 from redis.exceptions import RedisError
@@ -69,8 +70,20 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
 
         return await transact(read)
 
-    async def ping_accepted(self) -> dict[str, str]:
-        return await check_masters(self.repo, self.presence, self.on_connect)
+    async def ping_accepted(self, background: BackgroundTasks) -> dict[str, str]:
+        reconnected: list[tuple[str, datetime | None]] = []
+
+        async def queue_refresh(name: str, last_check: datetime | None) -> None:
+            reconnected.append((name, last_check))
+
+        async def refresh_reconnected() -> None:
+            await asyncio.gather(*(self.on_connect(name, since) for name, since in reconnected))
+
+        results = await check_masters(self.repo, self.presence, queue_refresh)
+        # Waiting for the configuration lock can exceed the Gateway timeout.
+        if reconnected:
+            background.add_task(refresh_reconnected)
+        return results
 
     async def list_due_controllers(self) -> list[str]:
         return await self.repo.ping_targets()
