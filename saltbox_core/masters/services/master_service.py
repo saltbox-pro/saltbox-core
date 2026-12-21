@@ -96,11 +96,11 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         for name in await self.repo.ping_targets():
             await transact(partial(pause, name))
 
-    async def configuration_card(self, master_id: str) -> MasterConfigurationProjectionSchema:
+    async def get_configuration_card(self, master_id: str) -> MasterConfigurationProjectionSchema:
         return await self.repo.get({'master_id': master_id}, projection_model=MasterConfigurationProjectionSchema)
 
     async def get_configuration(self, master_id: str) -> MasterConfigurationViewSchema:
-        return configuration_view(await self.configuration_card(master_id))
+        return configuration_view(await self.get_configuration_card(master_id))
 
     async def on_connect(self, name: str, last_check: datetime | None) -> None:
         try:
@@ -118,7 +118,7 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         error: ConfigurationError | None = None
         try:
             async with exchange_lock(master.id) as lock:
-                card = await self.configuration_card(master_id)
+                card = await self.get_configuration_card(master_id)
                 if card.id != master.id or card.status != MasterStatus.ACCEPTED:
                     raise ConfigurationExchangeException()
                 # Another connection signal may have refreshed the card while we waited.
@@ -159,7 +159,7 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         lock: Lock,
         context: AuditRequestContext | None = None,
     ) -> None:
-        previous = card.snapshot()
+        previous = card.get_snapshot()
         fields = snapshot_fields(snapshot)
         if not await lock.owned():
             raise ConfigurationExchangeException()

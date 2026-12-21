@@ -4,7 +4,7 @@ import asyncio
 from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import BackgroundTasks
 from pydantic import ValidationError
@@ -140,6 +140,15 @@ async def exchange(
     return receipt
 
 
+def log_receipt_result(
+    name: str, operation_id: UUID, receipt: BridgeConfigurationCommandResponse, view: MasterConfigurationViewSchema
+) -> None:
+    if receipt.result == 'failed':
+        logger.error('Configuration operation %s failed for %s', operation_id, name)
+    elif view.result == 'unknown':
+        logger.warning('Unconfirmed configuration operation %s for %s', operation_id, name)
+
+
 class ConfigurationOperations:
     def __init__(self, service: MasterService) -> None:
         self.service = service
@@ -147,13 +156,22 @@ class ConfigurationOperations:
     async def begin(self, name: str, user: UserShort) -> ConfigurationEditorSchema:
         master = await self.service.get_accepted_by_master_id(name)
         async with exchange_lock(master.id):
-            card = await self.service.configuration_card(name)
+            card = await self.service.get_configuration_card(name)
             view = configuration_view(card)
             if master.id != card.id or not view.editable:
                 raise ConfigurationExchangeException()
             editor = Editor(master.id, user.sub)
             await editor.acquire()
             return ConfigurationEditorSchema(session_id=editor.session_id, configuration=view)
+
+    async def renew(self, name: str, user: UserShort, session_id: UUID) -> None:
+        master = await self.service.get_accepted_by_master_id(name)
+        await Editor(master.id, user.sub, session_id).renew()
+
+    async def release(self, name: str, user: UserShort, session_id: UUID) -> None:
+        master = await self.service.get_accepted_by_master_id(name)
+        async with exchange_lock(master.id):
+            await Editor(master.id, user.sub, session_id).release()
 
     async def submit(
         self, name: str, body: ConfigurationUpdateRequestSchema, user: UserShort, background: BackgroundTasks
@@ -162,9 +180,9 @@ class ConfigurationOperations:
             raise InvalidConfigurationException()
         master = await self.service.get_accepted_by_master_id(name)
         async with exchange_lock(master.id) as lock:
-            card = await self.service.configuration_card(name)
+            card = await self.service.get_configuration_card(name)
             view = configuration_view(card)
-            snapshot = card.snapshot()
+            snapshot = card.get_snapshot()
             if card.id != master.id or not view.editable or not snapshot:
                 raise ConfigurationExchangeException()
             editor = Editor(card.id, user.sub, body.session_id)
@@ -211,7 +229,7 @@ class ConfigurationOperations:
                 raise InvalidConfigurationException()
             snapshot = receipt.snapshot
             if receipt.result in {'saved', 'restarting', 'applied'} and snapshot and snapshot.managed == target:
-                previous = card.snapshot()
+                previous = card.get_snapshot()
                 if previous is None:
                     raise ConfigurationExchangeException()
                 snapshot.running = previous.running
@@ -228,6 +246,7 @@ class ConfigurationOperations:
                         view.result = 'unknown'
             else:
                 view.result = 'unknown' if receipt.result in {'unknown', 'restarting', 'saved', 'applied'} else 'failed'
+            log_receipt_result(name, body.operation_id, receipt, view)
         if body.action != 'save' and view.result != 'restarting':
             await audit.publish(name, 'apply', [], context, result=view.result)
         return view
@@ -245,11 +264,11 @@ class ConfigurationOperations:
             async with asyncio.timeout(180):
                 while True:
                     await asyncio.sleep(3)
-                    current = await self.service.configuration_card(card.master_id)
+                    current = await self.service.get_configuration_card(card.master_id)
                     if current.id != card.id or current.status != MasterStatus.ACCEPTED:
                         break
                     if current.configuration and current.configuration.confirmed_at > since:
-                        snapshot = current.snapshot()
+                        snapshot = current.get_snapshot()
                         if snapshot and snapshot.saved == expected.saved and snapshot.is_applied():
                             result = 'applied'
                             break

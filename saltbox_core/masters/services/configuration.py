@@ -122,7 +122,7 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
 
 
 def configuration_view(master: MasterConfigurationProjectionSchema) -> MasterConfigurationViewSchema:
-    snapshot = master.snapshot()
+    snapshot = master.get_snapshot()
     return MasterConfigurationViewSchema(
         editable=bool(master.status == MasterStatus.ACCEPTED and master.availability == 'available' and snapshot),
         catalog=snapshot.catalog if snapshot else None,

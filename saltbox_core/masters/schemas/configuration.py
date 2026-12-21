@@ -4,9 +4,13 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from saltbox_bridge_messages import ConfigurationValues, ControllerConfiguration, MasterStatus, OptionHint
+from saltbox_bridge_messages import ConfigurationValues, ControllerConfiguration, MasterStatus
+from saltbox_bridge_messages import OptionHint as BridgeOptionHint
 from saltbox_sdk.db.mongo.schemas_base import IDMixin
 from saltbox_sdk.utilities.helpers import Iso8601ZDatetime
+
+# Keep the client-facing name independent of the Bridge Messages model.
+type OptionHint = BridgeOptionHint
 
 ConfigurationError = Literal['unavailable', 'invalid_response', 'read_failed', 'invalid_configuration', 'unsupported']
 
@@ -31,7 +35,7 @@ class MasterConfigurationProjectionSchema(IDMixin):
     bridge_version: str | None = None
     configuration: ConfigurationStateSchema | None = None
 
-    def snapshot(self) -> ControllerConfiguration | None:
+    def get_snapshot(self) -> ControllerConfiguration | None:
         if not self.configuration or not self.salt_version or not self.bridge_version:
             return None
         return ControllerConfiguration(
@@ -82,12 +86,17 @@ class MasterConfigurationViewSchema(BaseModel):
 type MasterConfigurationView = MasterConfigurationViewSchema
 
 
-class EditSessionSchema(BaseModel):
+class EditSessionUpdateRequestSchema(BaseModel):
     model_config = ConfigDict(extra='forbid', title='EditSession')
     session_id: UUID
 
 
-class ConfigurationEditorSchema(EditSessionSchema):
+type EditSessionSchema = EditSessionUpdateRequestSchema
+
+
+class ConfigurationEditorSchema(BaseModel):
+    model_config = ConfigDict(extra='forbid', title='EditSession')
+    session_id: UUID
     configuration: MasterConfigurationView
 
 
