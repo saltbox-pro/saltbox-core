@@ -44,7 +44,7 @@ def test_discovery_contract():
     files = paths[PREFIX + '/{source_id}/files']
     for method in ('get', 'put', 'delete'):
         parameter = next(p for p in files[method]['parameters'] if p['name'] == 'path')
-        assert parameter['schema']['maxLength'] == 1024
+        assert parameter['schema']['maxLength'] == 512
     uploads = [op for op in operations if op['x-request-body-stream']]
     assert uploads == [files['put']]
     binary_schema = {'type': 'string', 'format': 'binary'}
@@ -86,7 +86,7 @@ def test_file_and_tree_at_path_limits(client):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     source = f'{PREFIX}/{source_id}'
     prefix = 'a/' * 20
-    name = 'end"file'.ljust(1024 - len(prefix), 'я')
+    name = 'end"file'.ljust(512 - len(prefix), 'я')
     path = prefix + name
     saved = client.put(f'{source}/files', params={'path': path}, headers={'If-Match': '0'}, content=b'data')
     assert saved.status_code == 200
@@ -104,7 +104,7 @@ def test_file_and_tree_at_path_limits(client):
     assert deleted.status_code == 200
 
 
-@pytest.mark.parametrize('path', ['a/' * 21 + 'file', 'я' * 1025])
+@pytest.mark.parametrize('path', ['a/' * 21 + 'file', 'я' * 513])
 def test_file_api_rejects_paths_over_limits(client, path):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     source = f'{PREFIX}/{source_id}'
@@ -116,11 +116,12 @@ def test_file_api_rejects_paths_over_limits(client, path):
     assert client.get(source).json()['version'] == 0
 
 
-def test_template_path_limits_include_directory_and_description_suffix(client):
+@pytest.mark.parametrize('char', ['я', '\U00010000'])
+def test_template_path_limits_include_directory_and_description_suffix(client, char):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     source = f'{PREFIX}/{source_id}'
     directory = '/'.join(['a'] * 20)
-    name = 'я' * (1024 - len(directory) - len('/.box.json'))
+    name = char * (512 - len(directory) - len('/.box.json'))
     body = {'directory': directory, 'file_name': name, 'meta': {'fun': 'test.ping', 'json_schema': {}}}
     headers = {'If-Match': '0'}
     for change in ({'directory': f'{directory}/b', 'file_name': 'demo'}, {'file_name': name + 'x'}):
@@ -132,6 +133,9 @@ def test_template_path_limits_include_directory_and_description_suffix(client):
     assert saved.status_code == 201
     template = client.get(f'{source}/templates/{saved.json()["template_id"]}').json()
     assert template['path'] == f'{directory}/{name}.box.json'
+    description = client.get(f'{source}/files', params={'path': template['path']})
+    assert description.status_code == 200
+    assert description.json() == body['meta']
 
 
 def test_first_read_error_returns_503_before_streaming(client, mocker, tmp_path):

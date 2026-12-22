@@ -6,7 +6,7 @@ from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId
 from saltbox_sdk.db.schemas_base import CreatedModifiedMixin
 
 DESCRIPTION_SUFFIX = '.box.json'
-MAX_PATH_LENGTH = 1024
+MAX_PATH_LENGTH = 512
 MAX_DIRECTORY_DEPTH = 20
 
 
