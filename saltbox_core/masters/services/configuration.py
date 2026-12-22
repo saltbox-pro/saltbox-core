@@ -9,6 +9,7 @@ from saltbox_bridge_messages import (
     ConfigurationValues,
     ControllerConfiguration,
     MasterStatus,
+    get_pending_parameters,
 )
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationParameterSchema,
@@ -64,16 +65,8 @@ def editor_fields(section: str, name: str) -> dict[str, Any]:
     }
 
 
-def effective_saved(snapshot: ControllerConfiguration, section: str, name: str) -> Any:
-    saved = getattr(snapshot.saved, section)
-    value = saved[name]
-    # Salt inherits the general log level when no separate file level is set.
-    if section == 'salt' and name == 'log_level_logfile' and value is None:
-        return saved.get('log_level')
-    return value
-
-
 def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameterSchema]:
+    pending = get_pending_parameters(snapshot)
     result = []
     for section in SECTIONS:
         running = getattr(snapshot.running, section)
@@ -91,10 +84,7 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
                         **({'running': running[name]} if name in running else {}),
                         **({'saved': saved[name]} if name in saved else {}),
                     },
-                    pending=name in running
-                    and name in saved
-                    and running[name] != effective_saved(snapshot, section, name)
-                    and running[name] != saved[name],
+                    pending=(section, name) in pending,
                 )
             )
     for name in sorted(snapshot.running.custom.keys() | snapshot.saved.custom.keys()):
@@ -111,7 +101,7 @@ def parameters(snapshot: ControllerConfiguration) -> list[ConfigurationParameter
                 editable=snapshot.catalog is not None,
                 managed=name in snapshot.managed.custom,
                 values=custom,
-                pending=custom.get('running') != custom.get('saved'),
+                pending=('custom', name) in pending,
                 nullable=True,
                 minimum=None,
                 maximum=None,

@@ -14,6 +14,7 @@ from saltbox_bridge_messages import (
     MasterStatus,
     OptionHint,
     SshPubKeyModel,
+    get_pending_parameters,
 )
 from saltbox_core.masters.exceptions import ConfigurationExchangeException, InvalidConfigurationException
 from saltbox_core.masters.schemas.configuration import ConfigurationUpdateRequestSchema
@@ -155,6 +156,29 @@ def test_custom_edits_cannot_bypass_standard_fields(name):
         ConfigurationValues(salt={}, bridge={}, custom={name: 'null'})
 
 
+def test_saved_null_needs_a_confirmed_running_value():
+    from saltbox_core.masters.services.configuration import parameters
+
+    state = snapshot()
+    state.saved.bridge['expire'] = None
+    assert not get_pending_parameters(state)
+    del state.running.bridge['expire']
+    assert get_pending_parameters(state) == {('bridge', 'expire')}
+    assert [(row.section, row.name) for row in parameters(state) if row.pending] == [('bridge', 'expire')]
+
+
+def test_pending_includes_custom_additions_changes_and_removals_only():
+    from saltbox_core.masters.services.configuration import parameters
+
+    state = snapshot()
+    state.running.bridge.update(expire=0, log_level='INFO')
+    state.running.custom = {'removed_option': 'null', 'changed_option': '1', 'same_option': 'true'}
+    state.saved.custom = {'added_option': 'null', 'changed_option': '1.0', 'same_option': 'true'}
+    changed = {'added_option', 'changed_option', 'removed_option'}
+    assert get_pending_parameters(state) == {('custom', name) for name in changed}
+    assert {row.name for row in parameters(state) if row.pending} == changed
+
+
 def test_inherited_file_log_level_is_not_pending():
     from saltbox_core.masters.services.configuration import parameters
 
@@ -162,10 +186,10 @@ def test_inherited_file_log_level_is_not_pending():
     state.running.bridge['expire'] = 0
     state.saved.salt.update(log_level='warning', log_level_logfile=None)
     state.running.salt.update(log_level='warning', log_level_logfile='warning')
-    assert state.is_applied()
+    assert not get_pending_parameters(state)
     assert not any(row.pending for row in parameters(state))
     state.running.salt['log_level_logfile'] = 'error'
-    assert not state.is_applied()
+    assert get_pending_parameters(state) == {('salt', 'log_level_logfile')}
     assert [row.name for row in parameters(state) if row.pending] == ['log_level_logfile']
 
 

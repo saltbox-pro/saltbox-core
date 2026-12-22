@@ -19,6 +19,7 @@ from saltbox_bridge_messages import (
     CoreConfigurationCommandRequest,
     MasterStatus,
     decode_value,
+    get_pending_parameters,
     public_name,
     value_kind,
 )
@@ -190,7 +191,7 @@ class ConfigurationOperations:
                 raise ConfigurationConflictException()
             try:
                 target = build_target(view, body, snapshot.managed)
-                if target == snapshot.managed and (body.action == 'save' or snapshot.is_applied()):
+                if target == snapshot.managed and (body.action == 'save' or not get_pending_parameters(snapshot)):
                     view.result = 'saved' if body.action == 'save' else 'applied'
                 else:
                     await editor.renew()
@@ -236,7 +237,7 @@ class ConfigurationOperations:
                     if receipt.result == 'restarting' and view.confirmed_at:
                         view.result = 'restarting'
                         background.add_task(self.confirm, card, snapshot, view.confirmed_at, context)
-                    elif snapshot.is_applied():
+                    elif not get_pending_parameters(snapshot):
                         view.result = 'applied'
                     else:
                         view.result = 'unknown'
@@ -265,7 +266,7 @@ class ConfigurationOperations:
                         break
                     if current.configuration and current.configuration.confirmed_at > since:
                         snapshot = current.get_snapshot()
-                        if snapshot and snapshot.saved == expected.saved and snapshot.is_applied():
+                        if snapshot and snapshot.saved == expected.saved and not get_pending_parameters(snapshot):
                             result = 'applied'
                             break
         except Exception as exc:
