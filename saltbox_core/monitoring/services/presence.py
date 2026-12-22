@@ -6,10 +6,11 @@ from typing import Annotated, Any
 from bson import ObjectId
 from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.asynchronous.database import AsyncDatabase
 
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
-from saltbox_core.monitoring.repositories.periods import PeriodRepository
-from saltbox_core.monitoring.repositories.presence import PresenceRepository
+from saltbox_core.monitoring.repositories.periods import PeriodRepository, get_period_repository
+from saltbox_core.monitoring.repositories.presence import PresenceRepository, get_presence_repository
 from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema, State
 from saltbox_core.monitoring.utils.periods import utc
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, transact
@@ -70,6 +71,16 @@ class PresenceService:
         await self.periods.transition('minion', ids, 'unknown', at, session)
 
 
-def get_presence_service(masters: Annotated[MasterRepository, Depends(get_master_repository)]) -> PresenceService:
-    db = masters.collection.database
-    return PresenceService(masters, PresenceRepository(db), PeriodRepository(db))
+def get_presence_service(
+    masters: Annotated[MasterRepository, Depends(get_master_repository)],
+    clients: Annotated[PresenceRepository, Depends(get_presence_repository)],
+    periods: Annotated[PeriodRepository, Depends(get_period_repository)],
+) -> PresenceService:
+    return PresenceService(masters, clients, periods)
+
+
+PresenceServiceDependency = Annotated[PresenceService, Depends(get_presence_service)]
+
+
+def build_presence_service(db: AsyncDatabase, masters: MasterRepository) -> PresenceService:
+    return get_presence_service(masters, get_presence_repository(db), get_period_repository(db))

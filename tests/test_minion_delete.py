@@ -29,14 +29,15 @@ def tiq_tasks(mocker):
 
 
 @pytest.fixture
-def minion_service(mocked_db, tiq_tasks):
+def minion_service(mocked_db, tiq_tasks, presence_service):
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
 
     return get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
-        )
+        ),
+        presence_service,
     )
 
 

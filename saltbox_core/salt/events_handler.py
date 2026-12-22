@@ -15,6 +15,7 @@ from saltbox_core.minion_collections.repositories.extra_data import get_extra_da
 from saltbox_core.minion_collections.repositories.extra_data_category import get_extra_data_category_repository
 from saltbox_core.minion_collections.repositories.minion import get_minion_repository
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.salt.exceptions import StopProcessing
 from saltbox_core.salt.handlers.base_handler import BaseMessageHandler
@@ -39,7 +40,8 @@ class SaltEventsHandler:
         self.redis: aioredis.Redis = get_redis_now()
         self.mongo_db = get_mongo_db()
         self.master_repository = get_master_repository(db=self.mongo_db)
-        self.master_service = get_master_service(repo=self.master_repository)
+        presence = build_presence_service(self.mongo_db, self.master_repository)
+        self.master_service = get_master_service(repo=self.master_repository, presence=presence)
         self.extra_data_category_repository = get_extra_data_category_repository(db=self.mongo_db)
         self.extra_data_repository = get_extra_data_repository(
             db=self.mongo_db, extra_data_category_repository=self.extra_data_category_repository
@@ -50,7 +52,7 @@ class SaltEventsHandler:
             extra_data_repository=self.extra_data_repository,
             collection_repository=self.collection_repository,
         )
-        self.minion_service = get_minion_service(repo=self.minion_repository)
+        self.minion_service = get_minion_service(repo=self.minion_repository, presence=presence)
 
         self.job_return_repository = get_job_return_repository(db=self.mongo_db, rdb=self.redis)
         self.job_return_service = get_job_return_service(rdb=self.redis, repo=self.job_return_repository)

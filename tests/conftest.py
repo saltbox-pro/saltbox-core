@@ -1,8 +1,10 @@
 import mongomock
 import pytest
 
+from saltbox_core.masters.repositories.master_repository import get_master_repository
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
 from saltbox_core.minion_collections.services.collection import CollectionService
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.tasks.repositories.policy.minion import PolicyMinionRepository
 from saltbox_core.tasks.repositories.policy.policy import PolicyRepository
 from saltbox_core.tasks.repositories.task.minion import TaskMinionRepository
@@ -32,9 +34,8 @@ def _project(doc, projection):
 class AsyncMockCollection:
     """Asynchronous wrapper for mongomock collection"""
 
-    def __init__(self, collection, mocker, database):
+    def __init__(self, collection, mocker):
         self.collection = collection
-        self.database = database
         self.write_concern = collection.write_concern
         self._inserted_docs = {}  # for storing inserted documents
         self.mocker = mocker
@@ -233,7 +234,7 @@ class AsyncMockDatabase:
 
     def __getitem__(self, collection_name):
         if collection_name not in self.collections:
-            self.collections[collection_name] = AsyncMockCollection(self.db[collection_name], self.mocker, self)
+            self.collections[collection_name] = AsyncMockCollection(self.db[collection_name], self.mocker)
         return self.collections[collection_name]
 
 
@@ -268,6 +269,11 @@ def mocked_db(mocker):
     returns it for use in tests.
     """
     return AsyncMockDatabase(mocker)
+
+
+@pytest.fixture
+def presence_service(mocked_db):
+    return build_presence_service(mocked_db, get_master_repository(mocked_db))
 
 
 @pytest.fixture

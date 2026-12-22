@@ -23,6 +23,7 @@ from saltbox_core.minion_collections.services.collection import get_collection_s
 from saltbox_core.minion_collections.services.extra_data import get_extra_data_service
 from saltbox_core.minion_collections.services.extra_data_category import get_extra_data_category_service
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.pillars.services.pillar import get_pillar_service
 from saltbox_core.pillars.services.pillar_crypto import get_pillar_crypto_service
@@ -47,7 +48,8 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     redis_db = get_redis_now()
 
     master_repository = get_master_repository(db=mongo_db)
-    master_service = get_master_service(repo=master_repository)
+    presence = build_presence_service(mongo_db, master_repository)
+    master_service = get_master_service(repo=master_repository, presence=presence)
     collection_repository = get_collection_repository(db=mongo_db)
     collection_service = get_collection_service(collection_repository=collection_repository, rdb=redis_db)
     extra_data_category_repository = get_extra_data_category_repository(db=mongo_db)
@@ -57,7 +59,7 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     minion_repository = get_minion_repository(
         db=mongo_db, extra_data_repository=extra_data_repository, collection_repository=collection_repository
     )
-    minion_service = get_minion_service(repo=minion_repository)
+    minion_service = get_minion_service(repo=minion_repository, presence=presence)
     extra_data_service = get_extra_data_service(repo=extra_data_repository, minion_repo=minion_repository)
     extra_data_category_service = get_extra_data_category_service(
         repo=extra_data_category_repository, extra_data_service=extra_data_service

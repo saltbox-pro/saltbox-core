@@ -1,8 +1,10 @@
 from datetime import datetime
-from typing import Any, ClassVar
+from typing import Annotated, Any, ClassVar
 
 from bson import ObjectId
+from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession
+from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.operations import _IndexKeyHint
 
 from saltbox_core.monitoring.schemas.periods import (
@@ -10,10 +12,13 @@ from saltbox_core.monitoring.schemas.periods import (
     HistoryViewSchema,
     HistoryWindowSchema,
     Kind,
+    PeriodProjectionSchema,
     State,
 )
 from saltbox_core.monitoring.utils.periods import timeline
+from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
+from saltbox_sdk.db.mongo.schemas_base import SortOrder
 
 
 class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
@@ -63,17 +68,21 @@ class PeriodRepository(BaseMongoRepository[AvailabilityPeriodModel]):
     ) -> HistoryViewSchema:
         # Periods never overlap. At most one earlier period can cover the left boundary.
         subject = {'kind': kind, 'subject_id': oid}
-        prior = await self.collection.find_one(
-            {**subject, 'started_at': {'$lt': window.start}},
-            {'_id': 0, 'started_at': 1},
-            sort=[('started_at', -1)],
+        prior = await self.get_list(
+            query={**subject, 'started_at': {'$lt': window.start}},
+            projection_model=PeriodProjectionSchema,
+            sort={'started_at': SortOrder.DESC},
+            limit=1,
             session=session,
         )
-        lower = prior['started_at'] if prior else window.start
-        rows = await self.collection.find(
-            {**subject, 'started_at': {'$gte': lower, '$lt': window.end}},
-            {'_id': 0, 'started_at': 1, 'ended_at': 1, 'status': 1},
-            sort=[('started_at', 1)],
+        rows = await self.get_list(
+            query={**subject, 'started_at': {'$gte': window.start, '$lt': window.end}},
+            projection_model=PeriodProjectionSchema,
+            sort={'started_at': SortOrder.ASC},
             session=session,
-        ).to_list()
-        return timeline(window, rows)
+        )
+        return timeline(window, prior + rows)
+
+
+def get_period_repository(db: Annotated[AsyncDatabase, Depends(get_mongo)]) -> PeriodRepository:
+    return PeriodRepository(db)

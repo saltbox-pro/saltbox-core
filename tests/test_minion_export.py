@@ -8,20 +8,21 @@ from saltbox_core.minion_collections.services.minion import get_minion_service
 from saltbox_sdk.db.mongo.schemas_base import SortOrder
 
 
-def _build_service(mocked_db):
+@pytest.fixture
+def minion_service(mocked_db, presence_service):
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
 
     return get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
-        )
+        ),
+        presence_service,
     )
 
 
 @pytest.mark.asyncio
-async def test_iter_export_rows(mocked_db):
-    minion_service = _build_service(mocked_db)
+async def test_iter_export_rows(minion_service):
     await minion_service.process_grains(
         'master1', 'm2', {'os': 'ALT', 'efi-secure-boot': True, 'custom_grain': ['a', 'b']}
     )

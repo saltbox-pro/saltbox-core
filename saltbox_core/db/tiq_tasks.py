@@ -35,6 +35,7 @@ class _NotifyServicesStoreSingleton:
         from saltbox_core.minion_collections.repositories.minion import get_minion_repository
         from saltbox_core.minion_collections.services.collection import get_collection_service
         from saltbox_core.minion_collections.services.minion import get_minion_service
+        from saltbox_core.monitoring.services.presence import build_presence_service
         from saltbox_core.task_templates.repositories.template import get_task_template_repository
         from saltbox_core.task_templates.services.template import get_task_tpl_service
         from saltbox_core.tasks.repositories.policy.minion import get_policy_minion_repository
@@ -56,7 +57,8 @@ class _NotifyServicesStoreSingleton:
         mongo_db = get_mongo_db()
 
         master_repository = get_master_repository(db=mongo_db)
-        master_service = get_master_service(repo=master_repository)
+        presence = build_presence_service(mongo_db, master_repository)
+        master_service = get_master_service(repo=master_repository, presence=presence)
         job_return_repository = get_job_return_repository(db=mongo_db, rdb=rdb)
         job_return_service = get_job_return_service(repo=job_return_repository, rdb=rdb)
         job_repository = get_job_repository(db=mongo_db)
@@ -72,7 +74,7 @@ class _NotifyServicesStoreSingleton:
             extra_data_repository=extra_data_repository,
             collection_repository=collection_repository,
         )
-        minion_service = get_minion_service(repo=minion_repository)
+        minion_service = get_minion_service(repo=minion_repository, presence=presence)
 
         task_status_repository = get_task_status_repository(db=mongo_db)
         task_status_service = get_task_status_service(repo=task_status_repository)

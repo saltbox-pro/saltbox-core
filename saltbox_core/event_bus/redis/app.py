@@ -27,6 +27,7 @@ from saltbox_core.minion_collections.repositories.extra_data_category import get
 from saltbox_core.minion_collections.repositories.minion import MinionRepository, get_minion_repository
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import PillarRepository, get_pillar_repository
 from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
 from saltbox_core.pillars.services.pillar_crypto import PillarCryptoService, get_pillar_crypto_service
@@ -75,7 +76,8 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     mongo_db = get_mongo_db()
     redis_db = await aioredis.from_url(REDIS_SETTINGS.redis_url, **REDIS_SETTINGS.redis_connection_kwargs)
     master_repository: MasterRepository = get_master_repository(db=mongo_db)
-    master_service: MasterService = get_master_service(repo=master_repository)
+    presence = build_presence_service(mongo_db, master_repository)
+    master_service: MasterService = get_master_service(repo=master_repository, presence=presence)
     extra_data_category_repository = get_extra_data_category_repository(db=mongo_db)
     extra_data_repository = get_extra_data_repository(
         db=mongo_db, extra_data_category_repository=extra_data_category_repository
@@ -84,7 +86,7 @@ async def lifespan(context: ContextRepo) -> AsyncIterator[None]:
     minion_repository: MinionRepository = get_minion_repository(
         db=mongo_db, extra_data_repository=extra_data_repository, collection_repository=collection_repository
     )
-    minion_service: MinionService = get_minion_service(repo=minion_repository)
+    minion_service: MinionService = get_minion_service(repo=minion_repository, presence=presence)
     job_return_repository: JobReturnRepository = get_job_return_repository(db=mongo_db, rdb=redis_db)
     job_return_service: JobReturnService = get_job_return_service(rdb=redis_db, repo=job_return_repository)
     job_repository: JobRepository = get_job_repository(db=mongo_db)

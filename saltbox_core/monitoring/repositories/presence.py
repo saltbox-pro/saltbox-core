@@ -1,10 +1,13 @@
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from bson import ObjectId
+from fastapi import Depends
 from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.cursor import AsyncCursor
+from pymongo.asynchronous.database import AsyncDatabase
 
+from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
 from saltbox_sdk.db.mongo.schemas_base import IDMixin
 
@@ -27,3 +30,7 @@ class PresenceRepository(BaseMongoRepository[IDMixin]):
         if status == 'online':
             fields['last_activity'] = at
         await self.collection.update_many({'_id': {'$in': ids}}, {'$set': fields}, session=session)
+
+
+def get_presence_repository(db: Annotated[AsyncDatabase, Depends(get_mongo)]) -> PresenceRepository:
+    return PresenceRepository(db)

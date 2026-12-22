@@ -1,7 +1,12 @@
 from datetime import UTC, datetime
-from typing import Any
 
-from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema, PeriodSchema, State
+from saltbox_core.monitoring.schemas.periods import (
+    HistoryViewSchema,
+    HistoryWindowSchema,
+    PeriodProjectionSchema,
+    PeriodSchema,
+    State,
+)
 
 
 def utc(value: datetime) -> datetime:
@@ -10,7 +15,7 @@ def utc(value: datetime) -> datetime:
 
 def timeline(
     window: HistoryWindowSchema,
-    rows: list[dict[str, Any]],
+    rows: list[PeriodProjectionSchema],
 ) -> HistoryViewSchema:
     result: list[PeriodSchema] = []
     cursor = window.start
@@ -27,8 +32,8 @@ def timeline(
         cursor = end
 
     for row in rows:
-        append('unknown', utc(row['started_at']))
-        end = row['ended_at'] or window.end
-        append(row['status'], utc(end))
+        append('unknown', utc(row.started_at))
+        end = row.ended_at or window.end
+        append(row.status, utc(end))
     append('unknown', window.end)
     return HistoryViewSchema(start=window.start, end=window.end, periods=result)

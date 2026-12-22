@@ -17,6 +17,7 @@ from saltbox_core.minion_collections.repositories.extra_data_category import get
 from saltbox_core.minion_collections.repositories.minion import get_minion_repository
 from saltbox_core.minion_collections.services.collection import get_collection_service
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.task_templates.repositories.template import get_task_template_repository
 from saltbox_core.task_templates.services.template import get_task_tpl_service
@@ -53,9 +54,12 @@ class TasksWatcher:
         collection_repository = get_collection_repository(db)
         collection_service = get_collection_service(collection_repository, rdb)
         extra_data_repository = get_extra_data_repository(db, get_extra_data_category_repository(db))
-        minion_service = get_minion_service(get_minion_repository(db, extra_data_repository, collection_repository))
+        master_repository = get_master_repository(db)
+        presence = build_presence_service(db, master_repository)
+        minion_repository = get_minion_repository(db, extra_data_repository, collection_repository)
+        minion_service = get_minion_service(minion_repository, presence)
         task_template_service = get_task_tpl_service(get_task_template_repository(db), get_pillar_repository(db))
-        master_service = get_master_service(get_master_repository(db))
+        master_service = get_master_service(master_repository, presence)
         job_return_service = get_job_return_service(rdb=rdb, repo=get_job_return_repository(db, rdb))
         job_service = get_job_service(
             rdb=rdb,

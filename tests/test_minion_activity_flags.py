@@ -87,7 +87,7 @@ async def test_flags_are_projected_through_aggregation(minion_repo):
     assert added_fields == ['is_never_active', 'is_not_active']
 
 
-async def test_process_presence_uses_backend_time(minion_repo, mocked_db, mocker):
+async def test_process_presence_uses_backend_time(minion_repo, mocked_db, mocker, presence_service):
     from types import SimpleNamespace
 
     async def transact(work):
@@ -98,7 +98,7 @@ async def test_process_presence_uses_backend_time(minion_repo, mocked_db, mocker
     minion_repo.collection.collection.insert_one({'minion_id': 'm1', 'master': 'master1', 'last_activity': None})
     started = utc_now().replace(microsecond=0)
 
-    await get_minion_service(minion_repo).process_presence(master_id='master1', minions=['m1'])
+    await get_minion_service(minion_repo, presence_service).process_presence(master_id='master1', minions=['m1'])
 
     minion = minion_repo.collection.collection.find_one({'minion_id': 'm1'})
     assert minion['last_activity'] >= started.replace(tzinfo=None)

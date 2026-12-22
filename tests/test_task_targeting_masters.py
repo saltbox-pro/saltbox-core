@@ -60,10 +60,10 @@ def minion_repo(mocked_db):
 
 
 @pytest.fixture
-def minion_service(minion_repo, mocker):
+def minion_service(minion_repo, mocker, presence_service):
     mocker.patch.object(minion_repo, 'aggregate', mocker.AsyncMock(return_value=[]))
 
-    return get_minion_service(minion_repo)
+    return get_minion_service(minion_repo, presence_service)
 
 
 @pytest.fixture

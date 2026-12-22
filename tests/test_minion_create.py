@@ -13,13 +13,14 @@ pytestmark = pytest.mark.asyncio
 
 
 @pytest.fixture
-def minion_service(mocked_db, mocker):
+def minion_service(mocked_db, mocker, presence_service):
     category_repo = ExtraDataCategoryRepository(mocked_db)
     extra_data_repo = ExtraDataRepository(mocked_db, extra_data_category_repository=category_repo)
     service = get_minion_service(
         MinionRepository(
             mocked_db, extra_data_repository=extra_data_repo, collection_repository=CollectionRepository(mocked_db)
-        )
+        ),
+        presence_service,
     )
 
     async def get(query):

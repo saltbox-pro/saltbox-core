@@ -11,6 +11,7 @@ from saltbox_core.minion_collections.repositories.extra_data_category import get
 from saltbox_core.minion_collections.repositories.minion import get_minion_repository
 from saltbox_core.minion_collections.services.collection import get_collection_service
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.pillars.services.pillar import get_pillar_service
 from saltbox_core.pillars.services.pillar_crypto import get_pillar_crypto_service
@@ -58,7 +59,8 @@ async def run_stage() -> None:
     sshfs_sync_service = await get_sshfs_sync()
     template_service = get_task_tpl_service(template_repository, pillar_repository)
     file_service = get_sshfs_file_service(repo=file_repository, sshfs_sync_service=sshfs_sync_service)
-    master_service = get_master_service(repo=master_repository)
+    presence = build_presence_service(db, master_repository)
+    master_service = get_master_service(repo=master_repository, presence=presence)
     tpl_source_service = get_tpl_source_service(
         repo=template_source_repository, template_service=template_service, file_service=file_service
     )
@@ -91,7 +93,7 @@ async def run_stage() -> None:
 
     async with get_redis_now() as rdb:
         collections_service = get_collection_service(collection_repository=collection_repository, rdb=rdb)
-        minion_service = get_minion_service(repo=minion_repository)
+        minion_service = get_minion_service(repo=minion_repository, presence=presence)
         crypto_service = get_pillar_crypto_service()
         pillar_service = get_pillar_service(
             repo=pillar_repository,

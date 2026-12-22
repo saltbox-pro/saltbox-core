@@ -14,6 +14,7 @@ from saltbox_core.masters.repositories.master_repository import get_master_repos
 from saltbox_core.masters.services.master_service import get_master_service
 from saltbox_core.minion_collections.repositories.collection import get_collection_repository
 from saltbox_core.minion_collections.services.collection import get_collection_service
+from saltbox_core.monitoring.services.presence import build_presence_service
 from saltbox_core.pillars.repository import get_pillar_repository
 from saltbox_core.task_templates.repositories.template import get_task_template_repository
 from saltbox_core.task_templates.services.template import get_task_tpl_service
@@ -46,13 +47,15 @@ class JobsWatcher:
             get_policy_minion_repository(db), redis, get_policy_repository(db), collection_service
         )
 
+        master_repository = get_master_repository(db)
+        presence = build_presence_service(db, master_repository)
         self.job_return_service = get_job_return_service(rdb=redis, repo=get_job_return_repository(db, redis))
         self.job_service = get_job_service(
             rdb=redis,
             job_repository=get_job_repository(db),
             job_return_service=self.job_return_service,
             task_template_service=task_template_service,
-            master_service=get_master_service(get_master_repository(db)),
+            master_service=get_master_service(master_repository, presence),
         )
 
     async def timeout_job_return(self, job_return: JobReturnForJobWatcherSchema) -> None:

@@ -39,7 +39,7 @@ from saltbox_core.masters.services.configuration_lock import exchange_lock
 from saltbox_core.monitoring.repositories.periods import PeriodRepository
 from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema
 from saltbox_core.monitoring.services.controllers import check_masters, check_one
-from saltbox_core.monitoring.services.presence import PresenceService, get_presence_service
+from saltbox_core.monitoring.services.presence import PresenceService, PresenceServiceDependency
 from saltbox_core.monitoring.utils.periods import utc
 from saltbox_core.monitoring.utils.timing import missed_at
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
@@ -327,8 +327,10 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         return await self.get_list(query={'status': 'accepted'}, skip=0, limit=0, session=session)
 
 
-def get_master_service(repo: Annotated[MasterRepository, Depends(get_master_repository)]) -> MasterService:
-    presence = get_presence_service(repo)
+def get_master_service(
+    repo: Annotated[MasterRepository, Depends(get_master_repository)],
+    presence: PresenceServiceDependency,
+) -> MasterService:
     return MasterService(
         repo,
         periods=presence.periods,

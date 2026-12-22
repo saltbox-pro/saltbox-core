@@ -14,6 +14,12 @@ class HistoryWindowSchema(BaseModel):
     end: datetime
 
 
+class PeriodProjectionSchema(BaseModel):
+    status: State
+    started_at: datetime
+    ended_at: datetime | None
+
+
 class PeriodSchema(BaseModel):
     model_config = ConfigDict(title='Period')
 

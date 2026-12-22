@@ -8,18 +8,20 @@ from uuid import uuid4
 import pytest
 from bson import ObjectId
 from fastapi import BackgroundTasks, FastAPI
+from fastapi.testclient import TestClient
 from pymongo import AsyncMongoClient
 from pymongo.errors import BulkWriteError
 
 from saltbox_bridge_messages import MasterStatus, SshPubKeyModel
 from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema, MasterUpdateSchema
 from saltbox_core.masters.services import master_service
+from saltbox_core.minion_collections.services.minion import MinionServiceDependency
 from saltbox_core.monitoring.deps import history_window
 from saltbox_core.monitoring.repositories.periods import PeriodRepository
 from saltbox_core.monitoring.schemas.periods import HistoryWindowSchema
 from saltbox_core.monitoring.services import controllers, presence
-from saltbox_core.monitoring.utils.periods import timeline
 from saltbox_core.monitoring.utils.timing import missed_at
+from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.exceptions import SaltBoxValidationException
 
@@ -51,8 +53,22 @@ def database(mocked_db, mocker):
 
 
 @pytest.fixture
-def monitor(database):
-    return presence.get_presence_service(presence.MasterRepository(database))
+def monitor(presence_service):
+    return presence_service
+
+
+def test_request_shares_presence_between_masters_and_minions(mocked_db):
+    app = FastAPI()
+    app.dependency_overrides[get_mongo] = lambda: mocked_db
+
+    @app.get('/')
+    def check(masters: master_service.MasterServiceDependency, minions: MinionServiceDependency):
+        assert masters.presence is minions.presence
+        assert masters.repo is masters.presence.masters
+        assert masters.periods is masters.presence.periods
+
+    with TestClient(app) as client:
+        assert client.get('/').status_code == 200
 
 
 def test_future_window_and_server_cutoff(mocker):
@@ -63,7 +79,7 @@ def test_future_window_and_server_cutoff(mocker):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('boundary', [5, 10, 12, 20, 25])
+@pytest.mark.parametrize('boundary', [0, 2, 5, 10, 12, 20, 25, 30])
 async def test_history_includes_only_intersecting_periods(database, boundary):
     periods = PeriodRepository(database)
     for start, end, status in [(0, 5, 'online'), (10, 20, 'offline'), (25, None, 'online')]:
@@ -77,8 +93,12 @@ async def test_history_includes_only_intersecting_periods(database, boundary):
             }
         )
     window = HistoryWindowSchema(start=at(boundary), end=at(35))
-    expected = timeline(window, list(database['availability_periods'].collection.find()))
-    assert await periods.get_history('minion', 'm', window, session=None) == expected
+    history = await periods.get_history('minion', 'm', window, session=None)
+    expected = [(0, 5, 'online'), (5, 10, 'unknown'), (10, 20, 'offline'), (20, 25, 'unknown'), (25, 35, 'online')]
+    assert (history.start, history.end) == (window.start, window.end)
+    assert [(p.started_at, p.ended_at, p.status) for p in history.periods] == [
+        (at(max(boundary, start)), at(end), status) for start, end, status in expected if end > boundary
+    ]
 
 
 @pytest.mark.asyncio
@@ -161,7 +181,7 @@ async def test_manual_ping_returns_before_refresh(database, monitor, mocker):
         {'master_id': 'a', 'status': 'accepted', 'availability': 'unavailable', 'availability_checked_at': START}
     )
     await database.master.insert_one({'master_id': 'b', 'status': 'accepted', 'availability': 'available'})
-    service = master_service.get_master_service(monitor.masters)
+    service = master_service.get_master_service(monitor.masters, monitor)
     redis = mocker.AsyncMock()
     redis.keys.return_value = [b'lock:salt-buffer:member:current:one']
     mocker.patch.object(controllers, 'get_redis_now', return_value=redis)
@@ -195,7 +215,7 @@ async def test_recovery_closes_only_open_periods(database, monitor, mocker):
     await database.minions.insert_one({'master': 'a', 'minion_id': 'pc'})
     await monitor.observe('a', START, ['pc'])
     mocker.patch.object(master_service, 'utc_now', return_value=at(7200))
-    service = master_service.get_master_service(monitor.masters)
+    service = master_service.get_master_service(monitor.masters, monitor)
     await service.resume_observations()
     assert missed_at(START, at(59)) is None
     assert (await database.master.find_one({}))['availability'] == 'unknown'
@@ -217,7 +237,7 @@ async def test_ping_before_recovery_preserves_both_gaps(database, monitor, mocke
     client = await database.minions.insert_one({'master': 'a', 'minion_id': 'pc'})
     await monitor.periods.transition('master', [master.inserted_id], 'available', START, None)
     await monitor.observe('a', START, ['pc'])
-    service = master_service.get_master_service(monitor.masters)
+    service = master_service.get_master_service(monitor.masters, monitor)
     redis = mocker.AsyncMock()
     redis.keys.return_value = []
     mocker.patch.object(controllers, 'get_redis_now', return_value=redis)
@@ -253,7 +273,7 @@ async def test_ping_before_recovery_preserves_both_gaps(database, monitor, mocke
 
 @pytest.mark.asyncio
 async def test_rejection_requires_explicit_service_operation(database, monitor, mocker):
-    service = master_service.get_master_service(monitor.masters)
+    service = master_service.get_master_service(monitor.masters, monitor)
     key = SshPubKeyModel(type_name='test', public_key='test')
     oid = await service.create(
         MasterCreateSchema(
@@ -314,6 +334,12 @@ async def test_failed_period_batch_rolls_back_observations_and_history():
                     await periods.transition('minion', [], 'online', at(0), session)
                     await periods.transition('minion', ids, 'online', at(0), session)
                     await periods.transition('minion', ids, 'offline', at(1), session)
+                    window = HistoryWindowSchema(start=at(0.5), end=at(2))
+                    history = await periods.get_history('minion', ids[0], window, session=session)
+                    assert [(p.status, p.started_at, p.ended_at) for p in history.periods] == [
+                        ('online', window.start, at(1)),
+                        ('offline', at(1), window.end),
+                    ]
                     await periods.transition('minion', ids, 'online', at(1), session)
                 before = await periods.collection.find().sort('_id').to_list()
                 assert len(before) == 4

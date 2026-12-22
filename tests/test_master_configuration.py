@@ -16,7 +16,6 @@ from saltbox_bridge_messages import (
     SshPubKeyModel,
 )
 from saltbox_core.masters.exceptions import ConfigurationExchangeException, InvalidConfigurationException
-from saltbox_core.masters.repositories.master_repository import MasterRepository
 from saltbox_core.masters.schemas.configuration import ConfigurationUpdateRequestSchema
 from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema
 from saltbox_core.masters.services import configuration_audit as audit
@@ -37,7 +36,7 @@ def snapshot(running=60, saved=60):
 
 
 @pytest_asyncio.fixture
-async def controller(mocked_db, mocker):
+async def controller(presence_service, mocker):
     async def transact(work):
         return await work(SimpleNamespace(session=None))
 
@@ -46,7 +45,7 @@ async def controller(mocked_db, mocker):
     mocker.patch.object(audit.publisher, 'publish')
     mocker.patch('saltbox_core.monitoring.services.presence.transact', transact)
     mocker.patch('saltbox_core.masters.services.master_service.missing_configuration_channel', return_value=False)
-    service = get_master_service(MasterRepository(mocked_db))
+    service = get_master_service(presence_service.masters, presence_service)
     key = SshPubKeyModel(type_name='test', public_key='test')
     oid = await service.create(
         MasterCreateSchema(

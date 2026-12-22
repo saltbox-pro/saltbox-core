@@ -7,9 +7,6 @@ from pymongo.asynchronous.client_session import AsyncClientSession as MongoAsync
 from pymongo.errors import BulkWriteError
 from pymongo.errors import DuplicateKeyError as MongoDuplicateKeyError
 
-from saltbox_core.masters.repositories.master_repository import (
-    get_master_repository,
-)
 from saltbox_core.minion_collections.exceptions import (
     MinionHasBeenActiveException,
     MinionMergeConflictException,
@@ -32,7 +29,7 @@ from saltbox_core.minion_collections.schemas.minion import (
 from saltbox_core.minion_collections.utils.activity_filter import get_never_active_query
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
 from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema
-from saltbox_core.monitoring.services.presence import PresenceService, get_presence_service
+from saltbox_core.monitoring.services.presence import PresenceService, PresenceServiceDependency
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, get_managed_transaction, transact
@@ -379,9 +376,9 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
 
 def get_minion_service(
     repo: Annotated[MinionRepository, Depends(get_minion_repository)],
+    presence: PresenceServiceDependency,
 ) -> MinionService:
-    masters = get_master_repository(repo.collection.database)
-    return MinionService(repo, presence=get_presence_service(masters))
+    return MinionService(repo, presence=presence)
 
 
 MinionServiceDependency = Annotated[MinionService, Depends(get_minion_service)]
