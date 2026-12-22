@@ -1,5 +1,7 @@
 import mongomock
 import pytest
+import pytest_asyncio
+from pymongo import AsyncMongoClient
 
 from saltbox_core.masters.repositories.master_repository import get_master_repository
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
@@ -121,21 +123,11 @@ class AsyncMockCollection:
 
     async def update_one(self, filter, update, upsert=False, array_filters=None, session=None):
         """Эмуляция метода update_one"""
-        # Проверяем, если в фильтре есть _id
-        if '_id' in filter:
-            doc_id = filter['_id']
-            if doc_id in self._inserted_docs:
-                # Обновляем документ в нашем внутреннем хранилище
-                if '$set' in update:
-                    for key, value in update['$set'].items():
-                        self._inserted_docs[doc_id][key] = value
-
-                # Обновляем документ в mongomock
-                result = self.collection.update_one(filter, update, upsert=upsert, array_filters=array_filters)
-                return self.mocker.MagicMock(modified_count=result.modified_count, matched_count=result.matched_count)
-
-        # Если не нашли документ по _id, пробуем обновить через mongomock
         result = self.collection.update_one(filter, update, upsert=upsert, array_filters=array_filters)
+        # Keep reads by ID in sync with all applied operators, including $inc, only after a match.
+        doc_id = filter.get('_id')
+        if result.matched_count and not isinstance(doc_id, dict) and doc_id in self._inserted_docs:
+            self._inserted_docs[doc_id] = self.collection.find_one({'_id': doc_id})
         return self.mocker.MagicMock(modified_count=result.modified_count, matched_count=result.matched_count)
 
     async def update_many(self, filter, update, upsert=False, session=None):
@@ -269,6 +261,14 @@ def mocked_db(mocker):
     returns it for use in tests.
     """
     return AsyncMockDatabase(mocker)
+
+
+@pytest_asyncio.fixture
+async def transactional_db(mocked_db, mocker):
+    """Run SDK transactions with real PyMongo sessions. In-memory collections do not roll back."""
+    async with AsyncMongoClient(connect=False) as client:
+        mocker.patch('saltbox_sdk.db.mongo.transaction._get_mongo_client', return_value=client)
+        yield mocked_db
 
 
 @pytest.fixture

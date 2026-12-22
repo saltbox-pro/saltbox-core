@@ -1,3 +1,5 @@
+from saltbox_core.configuration_boxes.repositories.file import FileRepository
+from saltbox_core.configuration_boxes.repositories.source import SourceRepository
 from saltbox_core.jobs.repositories.job_repository import JobRepository
 from saltbox_core.jobs.repositories.job_return_repository import JobReturnRepository
 from saltbox_core.masters.repositories.master_repository import MasterRepository
@@ -31,6 +33,8 @@ async def init_mongo_db() -> None:
     collection_repository = CollectionRepository(database)
 
     reps: list[BaseMongoRepository] = [
+        SourceRepository(database),
+        FileRepository(database),
         JobRepository(database),
         JobReturnRepository(database, rdb),
         MasterRepository(database),
