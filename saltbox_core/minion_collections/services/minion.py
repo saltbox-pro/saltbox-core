@@ -309,7 +309,9 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
         )
 
         existing_ids = {minion.minion_id for minion in minions}
-        existing_ids_needing_grains = [minion.minion_id for minion in minions if minion.needs_grains()]
+        existing_ids_needing_grains = [
+            minion.minion_id for minion in minions if minion.last_activity is None or minion.grains.id is None
+        ]
         created_ids = [name for name in dict.fromkeys(minion_ids) if name not in existing_ids]
         if not created_ids:
             return [], existing_ids_needing_grains

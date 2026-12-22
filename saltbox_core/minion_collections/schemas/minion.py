@@ -235,12 +235,8 @@ class GrainsIdOnlySchema(BaseModel):
 
 class MinionForGrainsRequestSchema(IDMixin):
     minion_id: str
-    created: TimezoneAwareDatetime | None = None
     last_activity: TimezoneAwareDatetime | None = None
     grains: GrainsIdOnlySchema = Field(default_factory=GrainsIdOnlySchema)
-
-    def needs_grains(self) -> bool:
-        return self.last_activity is None or self.grains.id is None
 
 
 # REST
