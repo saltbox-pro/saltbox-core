@@ -491,6 +491,25 @@ def test_history_http_windows(contract_app, mocker):
     masters.get_availability_history.assert_awaited_once_with('test-master', mocker.ANY)
 
 
+def test_renew_edit_uses_injected_configuration_operations(contract_app, mocker):
+    from fastapi.testclient import TestClient
+
+    from saltbox_core.masters.deps import require_admin
+    from saltbox_core.masters.services.configuration_operations import get_configuration_operations
+
+    user = UserShort(sub='admin')
+    session_id = uuid4()
+    operations = mocker.AsyncMock(spec=ConfigurationOperations)
+    contract_app.dependency_overrides[require_admin] = lambda: user
+    contract_app.dependency_overrides[get_configuration_operations] = lambda: operations
+
+    with TestClient(contract_app) as client:
+        response = client.post('/masters/test-master/configuration/edit/renew', json={'session_id': str(session_id)})
+
+    assert response.status_code == 200
+    operations.renew.assert_awaited_once_with('test-master', user, session_id)
+
+
 @pytest.mark.asyncio
 async def test_editor_http_permissions_and_session_body(contract_app, controller, locks):
     from fastapi.testclient import TestClient

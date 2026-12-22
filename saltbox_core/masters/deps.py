@@ -2,7 +2,6 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 
-from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_sdk.db.schemas_base import UserShort
 from saltbox_sdk.exceptions import PermissionDeniedException
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user
@@ -19,4 +18,3 @@ def require_admin(request: Request, user: Annotated[UserShort, Depends(get_curre
 
 
 Admin = Annotated[UserShort, Depends(require_admin)]
-Service = Annotated[MasterService, Depends(get_master_service)]

@@ -2,7 +2,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, BackgroundTasks, Body, Request
 
-from saltbox_core.masters.deps import Admin, Service, is_admin
+from saltbox_core.masters.deps import Admin, is_admin
 from saltbox_core.masters.schemas.configuration import (
     ConfigurationEditorSchema,
     ConfigurationUpdateRequestSchema,
@@ -11,7 +11,8 @@ from saltbox_core.masters.schemas.configuration import (
     MasterConfigurationView,
 )
 from saltbox_core.masters.schemas.master_schemas import MastersActions
-from saltbox_core.masters.services.configuration_operations import ConfigurationOperations
+from saltbox_core.masters.services.configuration_operations import ConfigurationOperationsDependency
+from saltbox_core.masters.services.master_service import MasterServiceDependency
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
 
 router = APIRouter(prefix='/{master_id}/configuration')
@@ -31,8 +32,10 @@ def with_access(view: MasterConfigurationView, request: Request) -> MasterConfig
         by_alias=True
     ),
 )
-async def get_configuration(master_id: str, service: Service, request: Request) -> MasterConfigurationView:
-    return with_access(await service.get_configuration(master_id), request)
+async def get_configuration(
+    master_id: str, master_service: MasterServiceDependency, request: Request
+) -> MasterConfigurationView:
+    return with_access(await master_service.get_configuration(master_id), request)
 
 
 @router.post(
@@ -42,8 +45,10 @@ async def get_configuration(master_id: str, service: Service, request: Request) 
         by_alias=True
     ),
 )
-async def refresh_configuration(master_id: str, service: Service, request: Request) -> MasterConfigurationView:
-    return with_access(await service.refresh_configuration(master_id), request)
+async def refresh_configuration(
+    master_id: str, master_service: MasterServiceDependency, request: Request
+) -> MasterConfigurationView:
+    return with_access(await master_service.refresh_configuration(master_id), request)
 
 
 @router.post(
@@ -53,8 +58,10 @@ async def refresh_configuration(master_id: str, service: Service, request: Reque
         policy='core.masters.configuration', action=MasterConfigurationAction.CONFIGURE
     ).model_dump(by_alias=True),
 )
-async def begin_edit(master_id: str, service: Service, user: Admin) -> ConfigurationEditorSchema:
-    return await ConfigurationOperations(service).begin(master_id, user)
+async def begin_edit(
+    master_id: str, configuration_service: ConfigurationOperationsDependency, user: Admin
+) -> ConfigurationEditorSchema:
+    return await configuration_service.begin(master_id, user)
 
 
 @router.post(
@@ -64,8 +71,13 @@ async def begin_edit(master_id: str, service: Service, user: Admin) -> Configura
         policy='core.masters.configuration', action=MasterConfigurationAction.CONFIGURE
     ).model_dump(by_alias=True),
 )
-async def renew_edit(master_id: str, body: Annotated[EditSessionSchema, Body()], service: Service, user: Admin) -> None:
-    await ConfigurationOperations(service).renew(master_id, user, body.session_id)
+async def renew_edit(
+    master_id: str,
+    body: Annotated[EditSessionSchema, Body()],
+    configuration_service: ConfigurationOperationsDependency,
+    user: Admin,
+) -> None:
+    await configuration_service.renew(master_id, user, body.session_id)
 
 
 @router.post(
@@ -76,9 +88,12 @@ async def renew_edit(master_id: str, body: Annotated[EditSessionSchema, Body()],
     ).model_dump(by_alias=True),
 )
 async def release_edit(
-    master_id: str, body: Annotated[EditSessionSchema, Body()], service: Service, user: Admin
+    master_id: str,
+    body: Annotated[EditSessionSchema, Body()],
+    configuration_service: ConfigurationOperationsDependency,
+    user: Admin,
 ) -> None:
-    await ConfigurationOperations(service).release(master_id, user, body.session_id)
+    await configuration_service.release(master_id, user, body.session_id)
 
 
 @router.post(
@@ -91,8 +106,8 @@ async def release_edit(
 async def update_configuration(
     master_id: str,
     body: Annotated[ConfigurationUpdate, Body()],
-    service: Service,
+    configuration_service: ConfigurationOperationsDependency,
     user: Admin,
     background: BackgroundTasks,
 ) -> MasterConfigurationView:
-    return await ConfigurationOperations(service).submit(master_id, body, user, background)
+    return await configuration_service.submit(master_id, body, user, background)

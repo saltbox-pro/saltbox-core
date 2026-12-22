@@ -334,3 +334,6 @@ def get_master_service(repo: Annotated[MasterRepository, Depends(get_master_repo
         periods=presence.periods,
         presence=presence,
     )
+
+
+MasterServiceDependency = Annotated[MasterService, Depends(get_master_service)]

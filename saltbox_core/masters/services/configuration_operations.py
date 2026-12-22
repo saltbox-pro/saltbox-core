@@ -3,10 +3,10 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import Annotated, Any
 from uuid import UUID, uuid4
 
-from fastapi import BackgroundTasks
+from fastapi import BackgroundTasks, Depends
 from pydantic import ValidationError
 from redis.asyncio.lock import Lock
 from redis.exceptions import RedisError
@@ -37,15 +37,11 @@ from saltbox_core.masters.schemas.configuration import (
     MasterConfigurationViewSchema,
 )
 from saltbox_core.masters.services import configuration_audit as audit
-from saltbox_core.masters.services.configuration import (
-    configuration_view,
-)
+from saltbox_core.masters.services.configuration import configuration_view
 from saltbox_core.masters.services.configuration_lock import Editor, exchange_lock
+from saltbox_core.masters.services.master_service import MasterService, MasterServiceDependency
 from saltbox_sdk.db.schemas_base import UserShort
 from saltbox_sdk.fastapi_utils.middlewares import AuditRequestContext
-
-if TYPE_CHECKING:
-    from saltbox_core.masters.services.master_service import MasterService
 
 
 def validate_custom(view: MasterConfigurationViewSchema, name: str, value: Any, exists: bool) -> None:
@@ -275,3 +271,10 @@ class ConfigurationOperations:
         except Exception as exc:
             logger.warning('No confirmation of configuration on %s (%s)', card.master_id, type(exc).__name__)
         await audit.publish(card.master_id, 'apply', [], context, result=result)
+
+
+def get_configuration_operations(master_service: MasterServiceDependency) -> ConfigurationOperations:
+    return ConfigurationOperations(master_service)
+
+
+ConfigurationOperationsDependency = Annotated[ConfigurationOperations, Depends(get_configuration_operations)]
