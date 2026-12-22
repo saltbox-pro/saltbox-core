@@ -7,6 +7,9 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from saltbox_core import __version__
 from saltbox_core.config import APP_DESC, APP_NAME, SETTINGS
+from saltbox_core.configuration_boxes.routers.file import router as configuration_file_router
+from saltbox_core.configuration_boxes.routers.source import router as configuration_source_router
+from saltbox_core.configuration_boxes.routers.template import router as configuration_template_router
 from saltbox_core.jobs.routers.jobs_router import router as jobs_router
 from saltbox_core.masters.routers.master_route import router as masters_router
 from saltbox_core.masters.routers.system_route import router as system_router
@@ -105,6 +108,9 @@ app.include_router(router=task_template_source_router)
 app.include_router(router=task_template_router)
 app.include_router(router=task_template_file_router)
 app.include_router(router=task_template_schema_router)
+app.include_router(configuration_source_router)
+app.include_router(configuration_file_router)
+app.include_router(configuration_template_router)
 app.include_router(filters_router)
 app.include_router(jobs_router)
 app.include_router(task_router)
