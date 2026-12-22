@@ -1,8 +1,10 @@
+import json
 from datetime import UTC, datetime
 
 import pytest
 from bson import BSON
 from pydantic import ValidationError
+from pymongo import AsyncMongoClient
 from pymongo.errors import DuplicateKeyError, InvalidOperation
 
 from saltbox_core.configuration_boxes.exceptions import (
@@ -23,6 +25,12 @@ from saltbox_core.configuration_boxes.schemas.source import (
     SourceUpdateSchema,
     SourceViewSchema,
 )
+from saltbox_core.configuration_boxes.schemas.template import (
+    TemplateCreateRequestSchema,
+    TemplateDetailSchema,
+    TemplateViewSchema,
+)
+from saltbox_core.configuration_boxes.services.file import FileService
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.mongo.transaction import MongoTransaction
 from saltbox_sdk.exceptions import DuplicateKeyException
@@ -56,6 +64,42 @@ def test_template_metadata_leaves_eight_kib_for_file_fields(monkeypatch):
     FileRepository.validate_template_meta(meta)
     with pytest.raises(ConfigurationBoxValidationException, match='meta: exceeds the BSON size limit'):
         FileRepository.validate_template_meta({**meta, 'title': 'ab'})
+
+
+@pytest.mark.asyncio
+async def test_schema_id_and_nested_references_round_trip_through_file_and_page():
+    schema = {
+        '$id': 'https://example.org/root.json',
+        '$defs': {'opt': {'type': 'object'}},
+        'properties': {'options': {'$ref': '#/$defs/opt'}},
+    }
+    meta = {'fun': 'test.ping', 'json_schema': schema, 'ui_schema': {'nested': [{'$ref': 'opt'}, {'$id': 'opt'}]}}
+    request = TemplateCreateRequestSchema.model_validate({'file_name': 'demo', 'meta': meta})
+    async with AsyncMongoClient(connect=False) as client:
+        repo = FileRepository(client.test)
+        saved, content = FileService(repo).prepare_template(request)
+        now = datetime.now(UTC)
+        raw = BSON.encode(
+            {
+                '_id': PyObjectId(),
+                'source_id': PyObjectId(),
+                'file_set_id': PyObjectId(),
+                'content_id': PyObjectId(),
+                'path': 'demo.box.json',
+                'created': now,
+                'modified': now,
+                'size': len(content),
+                'sha256': 'c' * 64,
+                'meta': saved,
+            }
+        )
+        document = raw.decode(codec_options=repo.collection.codec_options)
+        file = FileModel.model_validate(await repo.prepare_object_data(document))
+        view = TemplateViewSchema.model_validate(await repo.prepare_object_data(document, TemplateViewSchema))
+    detail = TemplateDetailSchema(version=4, name='demo', path=file.path, meta=file.meta, sls_content=None)
+    assert view.template_id == file.id
+    for response in (detail, view):
+        assert json.loads(response.model_dump_json())['meta'] == json.loads(content) == meta
 
 
 @pytest.fixture
@@ -256,6 +300,8 @@ async def test_file_lookups_require_source_and_active_set(mocked_db):
     assert (await repo.get_template(source, file_id, None)).id == file_id
     assert (await repo.find_by_path(source, 'demo.box.json', None)).id == file_id
     assert await repo.find_by_path(source, 'missing.box.json', None) is None
+    with pytest.raises(TypeError, match='active file set'):
+        await FileService(repo).get(file_id)
     with pytest.raises(TypeError, match='active file set'):
         await repo.get_list({'source_id': source.id})
     for field in ('id', 'file_set_id'):
