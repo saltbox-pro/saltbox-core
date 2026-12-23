@@ -11,6 +11,7 @@ from saltbox_core.masters.schemas.master_schemas import (
     MastersActions,
     MasterViewSchema,
 )
+from saltbox_core.masters.services import master_audit
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.monitoring.deps import history_window
 from saltbox_core.monitoring.schemas.periods import History, HistoryWindowSchema
@@ -93,6 +94,7 @@ async def master_accept(
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
     master: MasterModel = await master_service.accept(mid)
+    await master_audit.publish(MastersActions.ACCEPT, master.master_id, master.title)
 
     await notify_master_on_repos_update(master)
     return await master_service.get(query=master.id, projection_model=MasterViewSchema)
@@ -111,6 +113,7 @@ async def master_reject(
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
     master: MasterModel = await master_service.reject(mid)
+    await master_audit.publish(MastersActions.REJECT, master.master_id, master.title)
     return await master_service.get(query=master.id, projection_model=MasterViewSchema)
 
 
@@ -128,4 +131,6 @@ async def master_rename(
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
     master_obj_id = await master_service.update(query=mid, data={'title': body.title})
-    return await master_service.get(query=master_obj_id, projection_model=MasterViewSchema)
+    master = await master_service.get(query=master_obj_id, projection_model=MasterViewSchema)
+    await master_audit.publish(MastersActions.RENAME, master.master_id, body.title)
+    return master
