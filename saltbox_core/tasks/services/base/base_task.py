@@ -409,7 +409,7 @@ class BaseTaskService[
         expected_status: BaseTaskStatusCode | None = None,
     ) -> PyObjectId:
         """Return the matched id. Skip all writes if the expected status no longer matches."""
-        task_ids = await self.__update_tasks(
+        task_ids, _ = await self.__update_tasks(
             query=query,
             data=data,
             exclude_unset=exclude_unset,
@@ -431,7 +431,7 @@ class BaseTaskService[
         session: MongoAsyncClientSession | None = None,
         notify: bool = True,
     ) -> list[PyObjectId]:
-        return await self.__update_tasks(
+        task_ids, _ = await self.__update_tasks(
             query=query,
             data=data,
             exclude_unset=exclude_unset,
@@ -440,6 +440,7 @@ class BaseTaskService[
             session=session,
             notify=notify,
         )
+        return task_ids
 
     def _status_change(
         self,
@@ -484,14 +485,14 @@ class BaseTaskService[
         self,
         query: dict[str, Any] | PyObjectId,
         data: UpdateT | dict[str, Any],
-        exclude_unset: bool,
+        exclude_unset: bool = True,
         *,
         bulk: bool,
         expected_status: BaseTaskStatusCode | None = None,
-        operator: MongoUpdateOperator,
-        session: MongoAsyncClientSession | None,
-        notify: bool,
-    ) -> list[PyObjectId]:
+        operator: MongoUpdateOperator = MongoUpdateOperator.set,
+        session: MongoAsyncClientSession | None = None,
+        notify: bool = True,
+    ) -> tuple[list[PyObjectId], bool]:
         self._check_notify_session(session=session, notify=notify)
         if not isinstance(data, dict):
             update_data = data.model_dump(exclude={'id'}, exclude_unset=exclude_unset)
@@ -565,7 +566,7 @@ class BaseTaskService[
         if saved and 'ttl_jobs' in provided_fields:
             await self.__set_active_task_jobs_ttl(updated_ids, ttl=update_data['ttl_jobs'])
 
-        return updated_ids
+        return updated_ids, saved
 
     async def __set_active_task_jobs_ttl(self, task_ids: list[PyObjectId], ttl: int | None) -> None:
         for task_job in await self.__get_active_task_jobs(task_ids):
@@ -586,18 +587,21 @@ class BaseTaskService[
             session=session,
         )
 
-    async def run(self, query: dict[str, Any] | PyObjectId, force: bool = False) -> None:
+    async def run(self, query: dict[str, Any] | PyObjectId, force: bool = False) -> bool:
         task = await self.get(query=query, projection_model=self.short_schema)
         self._validate_run(task)
 
         if (
             task.status and task.status.type in [self.status_code_type.created, self.status_code_type.stopped]
         ) or force:
-            await self.update(
+            _, saved = await self.__update_tasks(
                 query=task.id,
+                bulk=False,
                 expected_status=None if force else task.status.type,
                 data={'status': self.status_code_type.running, 'status_data': {'reason': TaskRunReason.started}},
             )
+            return saved
+        return False
 
     async def stop(
         self,
@@ -638,12 +642,12 @@ class BaseTaskService[
             )
         return task_ids
 
-    async def restart_failed(self, obj_id: PyObjectId, body: RestartFailedBody) -> None:
+    async def restart_failed(self, obj_id: PyObjectId, body: RestartFailedBody) -> int | None:
         async with get_mongo_session_with_transaction() as session:
             obj = await self.get(query=obj_id, projection_model=self.short_schema, session=session)
             self._validate_run(obj)
             if not obj.status or obj.status.type == self.status_code_type.stopping:
-                return
+                return None
 
             codes = self.task_minion_service.status_code_type
             query: dict[str, Any] = {'obj_id': obj_id, 'status': codes.failed}
@@ -654,7 +658,7 @@ class BaseTaskService[
             if body.minions_by_ids:
                 query['minion_inner_id'] = {'$in': body.minions_by_ids}
 
-            await self.task_minion_service.bulk_update(
+            restarted = await self.task_minion_service.bulk_update(
                 query=query, data={'status': codes.pending, 'check_unactive_last_job_dt': None}, session=session
             )
             await self.update(
@@ -662,6 +666,9 @@ class BaseTaskService[
                 data={'status': self.status_code_type.running, 'status_data': {'reason': TaskRunReason.resumed}},
                 session=session,
             )
+        if not restarted and obj.status.type == self.status_code_type.running:
+            return None
+        return len(restarted)
 
     async def get_task_statuses(self, task_ids: list[PyObjectId]) -> dict[PyObjectId, BaseTaskStatusCode]:
         if not task_ids:

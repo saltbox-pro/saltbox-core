@@ -28,6 +28,7 @@ from saltbox_core.tasks.schemas.policy.policy import (
     PolicyTargetingMastersRequestSchema,
 )
 from saltbox_core.tasks.schemas.policy.status import PolicyStatusModel
+from saltbox_core.tasks.services import task_audit
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
 from saltbox_core.tasks.services.policy.policy import PolicyService, get_policy_service
 from saltbox_core.tasks.services.policy.status import PolicyStatusService, get_policy_status_service
@@ -103,7 +104,9 @@ async def policy_create(
             }
         )
     )
-    return await policy_service.get(query=obj_id)
+    policy = await policy_service.get(query=obj_id)
+    await task_audit.publish('policy', 'create', obj_id, policy)
+    return policy
 
 
 @router.post(
@@ -150,8 +153,10 @@ async def policy_update(
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyModel:
     await policy_service.update(query=pid, data=item.model_dump(exclude_unset=True))
-
-    return await policy_service.get(query=pid)
+    policy = await policy_service.get(query=pid)
+    if item.model_fields_set:
+        await task_audit.publish('policy', 'update', pid, item, name=policy.description or policy.fun)
+    return policy
 
 
 @router.post(
@@ -225,7 +230,9 @@ async def policy_minions_export(
     columns = [(name, name) for name in PolicyMinionExportSchema.model_fields]
     rows = policy_minion_service.iter_export_rows(query, sort=body.sort)
 
-    return csv_response(columns, rows, ['policy_results', str(pid)])
+    response = csv_response(columns, rows, ['policy_results', str(pid)])
+    await task_audit.publish_export('policy', pid, body, policy_minion_service)
+    return response
 
 
 @router.post(
@@ -286,8 +293,11 @@ async def policy_return_data(
 async def policy_run(
     pid: PyObjectId, policy_service: Annotated[PolicyService, Depends(get_policy_service)]
 ) -> PolicyModel:
-    await policy_service.run(query=pid)
-    return await policy_service.get(query=pid)
+    changed = await policy_service.run(query=pid)
+    policy = await policy_service.get(query=pid)
+    if changed:
+        await task_audit.publish('policy', 'run', pid, name=policy.description or policy.fun)
+    return policy
 
 
 @router.post(
@@ -298,8 +308,11 @@ async def policy_run(
 async def policy_stop(
     pid: PyObjectId, policy_service: Annotated[PolicyService, Depends(get_policy_service)]
 ) -> PolicyModel:
-    await policy_service.stop(query=pid)
-    return await policy_service.get(query=pid)
+    changed = await policy_service.stop(query=pid)
+    policy = await policy_service.get(query=pid)
+    if changed:
+        await task_audit.publish('policy', 'stop', pid, name=policy.description or policy.fun)
+    return policy
 
 
 @router.post(
@@ -312,7 +325,9 @@ async def policies_bulk_stop(
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> list[PolicyBulkStopResult]:
     policy_ids = list(dict.fromkeys(body.policy_ids))
-    await policy_service.stop(query=policy_ids)
+    stopped = await policy_service.stop(query=policy_ids)
+    if stopped:
+        await task_audit.publish('policy', 'bulk_stop', policy_ids=[str(obj_id) for obj_id in stopped])
     statuses = await policy_service.get_task_statuses(policy_ids)
     return [
         PolicyBulkStopResult.model_validate({'policy_id': policy_id, 'status': statuses[policy_id]})
@@ -331,5 +346,10 @@ async def policy_restart_failed(
     body: Annotated[RestartFailedBody, Body()],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyModel:
-    await policy_service.restart_failed(pid, body)
-    return await policy_service.get(query=pid)
+    restarted = await policy_service.restart_failed(pid, body)
+    policy = await policy_service.get(query=pid)
+    if restarted is not None:
+        await task_audit.publish(
+            'policy', 'restart_failed', pid, body, restarted_count=restarted, name=policy.description or policy.fun
+        )
+    return policy

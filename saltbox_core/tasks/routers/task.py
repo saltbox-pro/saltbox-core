@@ -28,6 +28,7 @@ from saltbox_core.tasks.schemas.task.task import (
     TaskSafeUpdateSchema,
     TaskTargetingMastersRequestSchema,
 )
+from saltbox_core.tasks.services import task_audit
 from saltbox_core.tasks.services.task.minion import TaskMinionService, get_task_minion_service
 from saltbox_core.tasks.services.task.status import TaskStatusService, get_task_status_service
 from saltbox_core.tasks.services.task.task import TaskService, get_task_service
@@ -103,7 +104,11 @@ async def task_create(
             }
         )
     )
-    return await task_service.get(query=obj_id)
+    task = await task_service.get(query=obj_id)
+    await task_audit.publish(
+        'task', 'create', obj_id, task, minions=[minion.model_dump() for minion in item.targeting.minions]
+    )
+    return task
 
 
 @router.post(
@@ -150,8 +155,10 @@ async def task_update(
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
     await task_service.update(query=tid, data=item.model_dump(exclude_unset=True))
-
-    return await task_service.get(query=tid)
+    task = await task_service.get(query=tid)
+    if item.model_fields_set:
+        await task_audit.publish('task', 'update', tid, item, name=task.description or task.fun)
+    return task
 
 
 @router.post(
@@ -225,7 +232,9 @@ async def task_minions_export(
     columns = [(name, name) for name in TaskMinionExportSchema.model_fields]
     rows = task_minion_service.iter_export_rows(query, sort=body.sort)
 
-    return csv_response(columns, rows, ['task_results', str(tid)])
+    response = csv_response(columns, rows, ['task_results', str(tid)])
+    await task_audit.publish_export('task', tid, body, task_minion_service)
+    return response
 
 
 @router.post(
@@ -294,8 +303,11 @@ async def task_return_data(
     openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def task_run(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
-    await task_service.run(query=tid)
-    return await task_service.get(query=tid)
+    changed = await task_service.run(query=tid)
+    task = await task_service.get(query=tid)
+    if changed:
+        await task_audit.publish('task', 'run', tid, name=task.description or task.fun)
+    return task
 
 
 @router.post(
@@ -304,8 +316,11 @@ async def task_run(tid: PyObjectId, task_service: Annotated[TaskService, Depends
     openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def task_stop(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
-    await task_service.stop(query=tid)
-    return await task_service.get(query=tid)
+    changed = await task_service.stop(query=tid)
+    task = await task_service.get(query=tid)
+    if changed:
+        await task_audit.publish('task', 'stop', tid, name=task.description or task.fun)
+    return task
 
 
 @router.post(
@@ -318,7 +333,9 @@ async def tasks_bulk_stop(
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> list[TaskBulkStopResult]:
     task_ids = list(dict.fromkeys(body.task_ids))
-    await task_service.stop(query=task_ids)
+    stopped = await task_service.stop(query=task_ids)
+    if stopped:
+        await task_audit.publish('task', 'bulk_stop', task_ids=[str(obj_id) for obj_id in stopped])
     statuses = await task_service.get_task_statuses(task_ids)
     return [
         TaskBulkStopResult.model_validate({'task_id': task_id, 'status': statuses[task_id]})
@@ -337,5 +354,10 @@ async def restart_failed(
     body: Annotated[RestartFailedBody, Body()],
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
-    await task_service.restart_failed(tid, body)
-    return await task_service.get(query=tid)
+    restarted = await task_service.restart_failed(tid, body)
+    task = await task_service.get(query=tid)
+    if restarted is not None:
+        await task_audit.publish(
+            'task', 'restart_failed', tid, body, restarted_count=restarted, name=task.description or task.fun
+        )
+    return task

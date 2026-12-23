@@ -125,9 +125,21 @@ async def test_no_partial_update_on_failed_save(conflict):
 async def test_filter_removal_allows_manual_run(conflict):
     policy_service, policy = conflict
     policy.status.data = {'reason': 'target_query_removed'}
-    await policy_service.run(policy.id)
+    assert await policy_service.run(policy.id)
     (event,) = policy_service.task_status_service.bulk_create.await_args.kwargs['data']
     assert event.type == 'running'
+
+
+@pytest.mark.parametrize(
+    ('status', 'count', 'expected'),
+    [('stopping', 1, None), ('running', 0, None), ('running', 2, 2), ('stopped', 0, 0)],
+)
+async def test_restart_failed_reports_only_applied_changes(conflict, status, count, expected):
+    policy_service, policy = conflict
+    policy.status.type = policy_service.status_code_type(status)
+    policy.status.data = {}
+    policy_service.task_minion_service.bulk_update.return_value = [PyObjectId() for _ in range(count)]
+    assert await policy_service.restart_failed(policy.id, RestartFailedBody()) == expected
 
 
 async def test_stop_retries_after_concurrent_dependency_edit(conflict):
@@ -169,7 +181,7 @@ async def test_delayed_run_does_not_override_stop(conflict):
     stopping = policy.model_copy(deep=True)
     stopping.status.type = policy_service.status_code_type.stopping
     policy_service.get.side_effect = [policy, stopping]
-    await policy_service.run(policy.id)
+    assert not await policy_service.run(policy.id)
     policy_service.repo.update.assert_not_awaited()
     policy_service.task_status_service.bulk_create.assert_not_awaited()
     policy_service._notify.assert_not_awaited()
