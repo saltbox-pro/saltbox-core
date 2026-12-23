@@ -33,6 +33,14 @@ class FilePathConflictException(ConfigurationBoxException):
         super().__init__(f'{self.detail}: {path}')
 
 
+class StateNameConflictException(ConfigurationBoxException):
+    status_code = status.HTTP_409_CONFLICT
+    detail = 'Conflicting SLS state name'
+
+    def __init__(self, state_name: str, first: str, second: str) -> None:
+        super().__init__(f'{self.detail} {state_name}: {first}, {second}')
+
+
 class SourceVersionMismatchException(ConfigurationBoxException):
     status_code = status.HTTP_412_PRECONDITION_FAILED
     detail = 'If-Match: working copy version has changed'

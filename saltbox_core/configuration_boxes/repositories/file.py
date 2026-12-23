@@ -17,7 +17,12 @@ from saltbox_core.configuration_boxes.exceptions import (
     TemplateNotFoundException,
 )
 from saltbox_core.configuration_boxes.repositories.working_copy import WorkingCopyRepository
-from saltbox_core.configuration_boxes.schemas.file import FileCreateSchema, FileModel, FileUpdateSchema
+from saltbox_core.configuration_boxes.schemas.file import (
+    FileCreateSchema,
+    FileModel,
+    FileUpdateSchema,
+    PathProjectionSchema,
+)
 from saltbox_core.configuration_boxes.schemas.source import SourceModel
 from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
@@ -106,6 +111,14 @@ class FileRepository(WorkingCopyRepository[FileModel, FileCreateSchema]):
         }
         if await self.exists(query, session=session):
             raise FilePathConflictException(path)
+
+    async def find_state_candidates(
+        self, source: SourceModel, state_name: str, session: AsyncClientSession
+    ) -> list[PathProjectionSchema]:
+        # A dot in a state name may come from a directory separator or a literal dot.
+        stem = '[./]'.join(re.escape(part) for part in state_name.split('.'))
+        query = {**self.build_file_set_filter(source), 'path': Regex(rf'^{stem}(?:/init)?\.sls(?![\s\S])')}
+        return await self.get_list(query, session=session, projection_model=PathProjectionSchema)
 
     @override
     async def insert(self, data: FileCreateSchema, tx: MongoTransaction) -> PyObjectId:

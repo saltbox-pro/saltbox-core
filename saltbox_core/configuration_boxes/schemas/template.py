@@ -1,10 +1,11 @@
 from typing import Any, Self
 
 from jsonschema.exceptions import SchemaError
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AliasPath, BaseModel, ConfigDict, Field, computed_field, field_validator, model_validator
 
 from saltbox_core.config import SETTINGS
-from saltbox_sdk.db.mongo.schemas_base import MongoQuery, PyObjectId
+from saltbox_core.configuration_boxes.utils import TemplatePath
+from saltbox_sdk.db.mongo.schemas_base import IDMixin, MongoQuery
 from saltbox_sdk.utilities.json_schema import JsonSchemaValidator  # type: ignore[attr-defined]
 
 
@@ -66,20 +67,37 @@ class TemplateUpdateRequestSchema(BaseModel):
     meta: TemplateMetaSchema = Field(repr=False)
 
 
-class TemplateResultSchema(BaseModel):
-    template_id: PyObjectId
+class TemplateResultSchema(IDMixin):
     version: int
 
 
-class TemplateViewSchema(BaseModel):
-    template_id: PyObjectId = Field(alias='_id', serialization_alias='template_id')
+class TemplateIdentitySchema(IDMixin):
     path: str
-    meta: dict[str, Any]
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def name(self) -> str:
+        return TemplatePath.from_description(self.path).name
 
 
-class TemplateDetailSchema(BaseModel):
-    version: int
-    name: str
-    path: str
+class TemplateViewSchema(TemplateIdentitySchema):
+    # The SDK projects dotted aliases. MongoDB returns those values nested under meta.
+    fun: str = Field(alias='meta.fun', validation_alias=AliasPath('meta', 'fun'), serialization_alias='fun')
+    title: str | dict[str, str] | None = Field(
+        default=None, alias='meta.title', validation_alias=AliasPath('meta', 'title'), serialization_alias='title'
+    )
+    description: str | dict[str, str] | None = Field(
+        default=None,
+        alias='meta.description',
+        validation_alias=AliasPath('meta', 'description'),
+        serialization_alias='description',
+    )
+    i18n: dict[str, dict[str, str]] | None = Field(
+        default=None, alias='meta.i18n', validation_alias=AliasPath('meta', 'i18n'), serialization_alias='i18n'
+    )
+
+
+class TemplateDetailSchema(TemplateIdentitySchema):
     meta: dict[str, Any]
     sls_content: str | None
+    version: int

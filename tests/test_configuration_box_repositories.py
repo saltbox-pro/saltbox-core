@@ -96,10 +96,11 @@ async def test_schema_id_and_nested_references_round_trip_through_file_and_page(
         document = raw.decode(codec_options=repo.collection.codec_options)
         file = FileModel.model_validate(await repo.prepare_object_data(document))
         view = TemplateViewSchema.model_validate(await repo.prepare_object_data(document, TemplateViewSchema))
-    detail = TemplateDetailSchema(version=4, name='demo', path=file.path, meta=file.meta, sls_content=None)
-    assert view.template_id == file.id
-    for response in (detail, view):
-        assert json.loads(response.model_dump_json())['meta'] == json.loads(content) == meta
+    detail = TemplateDetailSchema(_id=file.id, version=4, path=file.path, meta=file.meta, sls_content=None)
+    assert view.id == detail.id == file.id
+    assert view.fun == 'test.ping'
+    assert 'meta' not in view.model_dump()
+    assert json.loads(detail.model_dump_json())['meta'] == json.loads(content) == meta
 
 
 @pytest.fixture

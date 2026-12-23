@@ -61,8 +61,15 @@ def test_discovery_contract():
 
     assert not any(path.endswith('/lock') for path in paths)
     assert 'lock' not in spec['components']['schemas']['SourceViewSchema']['properties']
-    assert set(spec['components']['schemas']['TemplateViewSchema']['properties']) == {'template_id', 'path', 'meta'}
-    assert 'version' in spec['components']['schemas']['TemplateDetailSchema']['required']
+    schemas = spec['components']['schemas']
+    assert set(schemas['TemplateResultSchema']['properties']) == {'id', 'version'}
+    identity = {'id', 'name', 'path'}
+    assert set(schemas['TemplateViewSchema']['properties']) == identity | {'fun', 'title', 'description', 'i18n'}
+    assert set(schemas['TemplateViewSchema']['required']) == identity | {'fun'}
+    detail_fields = identity | {'version', 'meta', 'sls_content'}
+    assert set(schemas['TemplateDetailSchema']['properties']) == detail_fields
+    assert set(schemas['TemplateDetailSchema']['required']) == detail_fields
+    assert PREFIX + '/{source_id}/templates/{template_id}' in paths
 
 
 def test_tree_orders_files_and_implicit_directories_by_path(client, mocked_db, mocker):
@@ -131,7 +138,7 @@ def test_template_path_limits_include_directory_and_description_suffix(client, c
     assert client.get(source).json()['version'] == 0
     saved = client.post(f'{source}/templates', headers=headers, json=body)
     assert saved.status_code == 201
-    template = client.get(f'{source}/templates/{saved.json()["template_id"]}').json()
+    template = client.get(f'{source}/templates/{saved.json()["id"]}').json()
     assert template['path'] == f'{directory}/{name}.box.json'
     description = client.get(f'{source}/files', params={'path': template['path']})
     assert description.status_code == 200
@@ -436,6 +443,100 @@ def test_similar_paths_are_independent(client, first, second):
         assert client.get(url, params={'path': path}).content == path.encode()
 
 
+@pytest.mark.parametrize(
+    ('first', 'second'), [('demo/message.sls', 'demo/message/init.sls'), ('demo/message/init.sls', 'demo/message.sls')]
+)
+@pytest.mark.parametrize('first_paired', [False, True])
+@pytest.mark.parametrize('second_paired', [False, True])
+def test_sls_state_conflict_preserves_working_copy(client, first, second, first_paired, second_paired):
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    source = f'{PREFIX}/{source_id}'
+
+    def save(path, paired, version):
+        headers = {'If-Match': str(version)}
+        if not paired:
+            return client.put(f'{source}/files', params={'path': path}, headers=headers, content=path.encode())
+        directory, name = path.removesuffix('.sls').rsplit('/', 1)
+        body = {
+            'directory': directory,
+            'file_name': name,
+            'meta': {'fun': 'state.apply', 'json_schema': {}},
+            'sls_raw': path,
+        }
+        return client.post(f'{source}/templates', json=body, headers=headers)
+
+    assert save(first, first_paired, 0).json()['version'] == 1
+    before = client.post(f'{source}/tree')
+    conflict = save(second, second_paired, 1)
+    assert conflict.status_code == 409
+    assert first in conflict.json()['detail']
+    assert second in conflict.json()['detail']
+    current = client.post(f'{source}/tree')
+    assert current.headers['ETag'] == before.headers['ETag'] == '"1"'
+    assert current.json() == before.json()
+    assert client.get(f'{source}/files', params={'path': first}).content == first.encode()
+
+
+def test_sls_conflict_is_scoped_to_the_source_and_exact_state_name(client):
+    first, second = [client.post(PREFIX, json={'title': 'Example'}).json()['id'] for _ in range(2)]
+
+    def upload(source_id, path, version):
+        return client.put(
+            f'{PREFIX}/{source_id}/files', params={'path': path}, headers={'If-Match': str(version)}, content=b'state'
+        )
+
+    assert upload(first, 'a[1]/message.sls', 0).status_code == 200
+    assert upload(second, 'a[1]/message/init.sls', 0).status_code == 200
+    assert upload(second, 'a[1]/message/init/init.sls', 1).status_code == 200
+    assert upload(second, 'a1/message.sls', 2).status_code == 200
+    conflict = upload(second, 'a[1].message.sls', 3)
+    assert conflict.status_code == 409
+    assert 'a[1]/message/init.sls' in conflict.json()['detail']
+    assert 'a[1].message.sls' in conflict.json()['detail']
+
+
+def test_existing_conflict_does_not_block_replacement_or_a_different_state(client, mocked_db):
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    files = f'{PREFIX}/{source_id}/files'
+    path = 'demo/message/init.sls'
+    assert client.put(files, params={'path': path}, headers={'If-Match': '0'}, content=b'first').status_code == 200
+    # A working copy saved before state names were checked can contain both spellings.
+    collection = mocked_db.db[FileRepository.Meta.collection_name]
+    original = collection.find_one({'path': path})
+    collection.insert_one({**original, '_id': PyObjectId(), 'path': 'demo.message/init.sls'})
+
+    replaced = client.put(files, params={'path': path}, headers={'If-Match': '1'}, content=b'replaced')
+    assert replaced.json() == {'version': 2}
+    assert client.get(files, params={'path': path}).content == b'replaced'
+    other = client.put(files, params={'path': 'demo/message/init/init.sls'}, headers={'If-Match': '2'}, content=b'new')
+    assert other.json() == {'version': 3}
+
+
+def test_switch_to_state_apply_rejects_a_conflicting_pair_and_allows_retry(client):
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    source = f'{PREFIX}/{source_id}'
+    attachment = f'{source}/files?path=demo/message/init.sls'
+    assert client.put(attachment, content=b'first', headers={'If-Match': '0'}).json() == {'version': 1}
+    body = {'directory': 'demo', 'file_name': 'message', 'meta': {'fun': 'test.ping', 'json_schema': {}}}
+    created = client.post(f'{source}/templates', json=body, headers={'If-Match': '1'}).json()
+    url = f'{source}/templates/{created["id"]}'
+    original = client.get(url)
+    change = {'meta': {'fun': 'state.apply', 'json_schema': {}}, 'sls_raw': 'new'}
+    conflict = client.put(url, json=change, headers={'If-Match': original.headers['ETag']})
+    assert conflict.status_code == 409
+    assert 'demo/message/init.sls' in conflict.json()['detail']
+    assert 'demo/message.sls' in conflict.json()['detail']
+    assert client.get(url).json() == original.json()
+    assert client.get(f'{source}/files?path=demo/message.sls').status_code == 404
+    assert client.get(attachment).content == b'first'
+
+    assert client.put(attachment, content=b'second', headers={'If-Match': '2'}).json() == {'version': 3}
+    assert client.get(attachment).content == b'second'
+    assert client.delete(attachment, headers={'If-Match': '3'}).json() == {'version': 4}
+    assert client.put(url, json=change, headers={'If-Match': '4'}).json() == {'id': created['id'], 'version': 5}
+    assert client.get(url).json()['sls_content'] == 'new'
+
+
 def test_template_page_and_tree_only_show_the_active_file_set(client, mocked_db):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     source = f'{PREFIX}/{source_id}'
@@ -473,18 +574,19 @@ def test_template_lifecycle_keeps_id_and_versions_the_pair_once(client):
     state = {'fun': 'state.apply', 'json_schema': {}}
     created = client.post(templates, json=create_body, headers={'If-Match': '"0"'})
     assert created.status_code == 201
-    template_id = created.json()['template_id']
-    assert created.json() == {'template_id': template_id, 'version': 1}
+    template_id = created.json()['id']
+    assert created.json() == {'id': template_id, 'version': 1}
     url = f'{templates}/{template_id}'
     assert client.get(url).json()['sls_content'] is None
 
     for version, text in enumerate(('first', '  новая строка\n'), start=1):
         updated = client.put(url, json={'meta': state, 'sls_raw': text}, headers={'If-Match': str(version)})
-        assert updated.json() == {'template_id': template_id, 'version': version + 1}
+        assert updated.json() == {'id': template_id, 'version': version + 1}
         detail = client.get(url)
         assert detail.headers['ETag'] == f'"{version + 1}"'
         assert detail.headers['Cache-Control'] == 'no-store'
         assert detail.json() == {
+            'id': template_id,
             'version': version + 1,
             'name': 'demo',
             'path': 'sub/demo.box.json',
@@ -500,8 +602,28 @@ def test_template_lifecycle_keeps_id_and_versions_the_pair_once(client):
     recreated = client.post(templates, json=create_body, headers={'If-Match': '"4"'})
     assert recreated.status_code == 201
     assert recreated.json()['version'] == 5
-    assert recreated.json()['template_id'] != template_id
+    assert recreated.json()['id'] != template_id
     assert client.get(url).status_code == 404
+
+
+def test_template_list_returns_all_translations_and_keeps_full_metadata_in_detail(client):
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    templates = f'{PREFIX}/{source_id}/templates'
+    summary = {
+        'fun': 'state.apply',
+        'title': {'ru': 'Сообщение', 'en': 'Message'},
+        'description': 'Display a message',
+        'i18n': {'ru': {'text': 'Текст'}, 'en': {'text': 'Text'}},
+    }
+    meta = {**summary, 'json_schema': {'type': 'object'}, 'ui_schema': {'order': ['text']}, 'custom': [1, 2]}
+    body = {'directory': 'demo/message', 'file_name': 'init', 'meta': meta, 'sls_raw': 'message'}
+    created = client.post(templates, json=body, headers={'If-Match': '0'}).json()
+    identity = {'id': created['id'], 'name': 'init', 'path': 'demo/message/init.box.json'}
+
+    page = client.post(f'{templates}/list', json={'query': {'meta.fun': 'state.apply'}})
+    assert page.json() == {'data': [{**identity, **summary}], 'total': 1}
+    detail = client.get(f'{templates}/{created["id"]}')
+    assert detail.json() == {**identity, 'meta': meta, 'sls_content': 'message', 'version': 1}
 
 
 def test_template_update_keeps_files_detail_and_list_in_sync(client):
@@ -514,7 +636,7 @@ def test_template_update_keeps_files_detail_and_list_in_sync(client):
     }
     created = client.post(templates, json={'file_name': 'demo', **original}, headers={'If-Match': '"0"'})
     assert created.status_code == 201
-    template_id = created.json()['template_id']
+    template_id = created.json()['id']
     url = f'{templates}/{template_id}'
 
     def assert_template(version, *, meta, sls_raw):
@@ -532,7 +654,7 @@ def test_template_update_keeps_files_detail_and_list_in_sync(client):
         assert description.json() == meta
         assert sls.content == sls_raw.encode()
         assert page.json() == {
-            'data': [{'template_id': template_id, 'path': 'demo.box.json', 'meta': meta}],
+            'data': [{'id': template_id, 'name': 'demo', 'path': 'demo.box.json', 'fun': 'state.apply'}],
             'total': 1,
         }
 
@@ -548,7 +670,7 @@ def test_template_update_keeps_files_detail_and_list_in_sync(client):
     corrected = {'meta': {**meta, 'json_schema': {'type': 'object'}}, 'sls_raw': sls_raw}
     saved = client.put(url, json=corrected, headers=headers)
     assert saved.status_code == 200
-    assert saved.json() == {'template_id': template_id, 'version': 2}
+    assert saved.json() == {'id': template_id, 'version': 2}
     assert_template(2, **corrected)
 
 
@@ -590,11 +712,11 @@ def test_source_version_is_shared_across_attributes_templates_and_attachments(cl
     assert item['version'] == 1
     page = client.post(f'{templates}/list', json={})
     assert page.json() == {
-        'data': [{'template_id': item['template_id'], 'path': 'demo.box.json', 'meta': meta}],
+        'data': [{'id': item['id'], 'name': 'demo', 'path': 'demo.box.json', 'fun': 'state.apply'}],
         'total': 1,
     }
     assert page.headers['ETag'] == '"1"'
-    url = f'{templates}/{item["template_id"]}'
+    url = f'{templates}/{item["id"]}'
     detail = client.get(url)
     assert detail.json()['version'] == 1
     assert detail.headers['ETag'] == '"1"'
@@ -703,9 +825,12 @@ def test_list_filters_use_mongo_id(client):
 
     templates = f'{PREFIX}/{source_id}/templates'
     body = {'file_name': 'demo', 'meta': {'fun': 'test.ping', 'json_schema': {}}}
-    template_id = client.post(templates, json=body, headers={'If-Match': '0'}).json()['template_id']
+    template_id = client.post(templates, json=body, headers={'If-Match': '0'}).json()['id']
     other = client.post(templates, json={**body, 'file_name': 'other'}, headers={'If-Match': '1'})
     assert other.status_code == 201
     page = client.post(f'{templates}/list', json={'query': {'_id': template_id}}).json()
     assert page['total'] == 1
-    assert page['data'][0]['template_id'] == template_id
+    assert page['data'][0]['id'] == template_id
+    page = client.post(f'{templates}/list', json={'sort': {'_id': -1}, 'skip': 1, 'limit': 1}).json()
+    assert page['total'] == 2
+    assert [item['id'] for item in page['data']] == [template_id]

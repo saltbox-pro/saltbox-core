@@ -37,6 +37,21 @@ def test_template_paths_round_trip(directory):
     assert TemplatePath.from_description(path.description) == TemplatePath.from_sls(path.sls) == path
 
 
+@pytest.mark.parametrize(
+    ('sls', 'state_name'),
+    [
+        ('ping.sls', 'ping'),
+        ('demo/message.sls', 'demo.message'),
+        ('demo/message/init.sls', 'demo.message'),
+        ('demo/message/init/init.sls', 'demo.message.init'),
+        ('init.sls', 'init'),
+        ('init/example.sls', 'init.example'),
+    ],
+)
+def test_sls_state_name(sls, state_name):
+    assert TemplatePath.from_sls(sls).state_name == state_name
+
+
 @pytest.mark.parametrize('fun', ['grains.items', 'STATE.APPLY'])
 def test_editor_bodies_preserve_input(file_service, fun):
     meta = {
