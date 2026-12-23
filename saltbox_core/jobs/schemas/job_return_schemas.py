@@ -112,6 +112,7 @@ class JobReturnForTaskStatusUpdate(SourceMixin, IDMixin):
 
 
 class JobReturnForDataList(BaseModel):
+    fun: str | None = None
     jid: StrJid
     minion_id: str
     salt_master: str
@@ -119,6 +120,7 @@ class JobReturnForDataList(BaseModel):
 
 
 class JobReturnDataListSchema(BaseModel):
+    fun: str | None = Field(default=None, exclude=True)
     columns: list[str]
     data: list[dict[str, Any]] = Field(default_factory=list)
 

@@ -61,7 +61,8 @@ class JobReturnService(
                     if column_name not in columns:
                         columns.append(column_name)
 
-        return JobReturnDataListSchema(columns=list(columns), data=data)
+        functions = {row.fun for row in job_reruns}
+        return JobReturnDataListSchema(columns=columns, data=data, fun=functions.pop() if len(functions) == 1 else None)
 
     async def get_job_ids_by_return_status(self, job_ids: set[PyObjectId], status: JobReturnStatus) -> set[PyObjectId]:
         groups = await self.repo.aggregate(

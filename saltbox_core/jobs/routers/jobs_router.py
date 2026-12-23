@@ -25,9 +25,11 @@ from saltbox_core.jobs.schemas.job_schemas import (
 )
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.jobs.services.job_services import JobService, get_job_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.db.schemas_base import PaginatedResponse, Source, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
+from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user, get_opa_query
 
 router = APIRouter(prefix='/jobs', tags=['Jobs'])
@@ -127,7 +129,12 @@ async def job_set_ttl(
     body: Annotated[JobSetTtlBody, Body()],
     job_service: Annotated[JobService, Depends(get_job_service)],
 ) -> JobSetTtlResponse:
-    return await job_service.set_ttl(job_id=body.job_id, ttl=body.ttl, minions=body.minions)
+    result = await job_service.set_ttl(job_id=body.job_id, ttl=body.ttl, minions=body.minions)
+    if not body.minions or result.minions:
+        await audit.publish_action(
+            'job.set_ttl', AuditResourceType.JOBS, '/jobs', body.job_id, body=result, ttl=body.ttl
+        )
+    return result
 
 
 @router.post(
@@ -236,11 +243,21 @@ async def job_returns_csv(
     for item in data.data:
         writer.writerow([item.get(column_name) for column_name in data.columns])
 
-    return Response(
+    response = Response(
         content=buffer.getvalue(),
         media_type='text/csv; charset=utf-8',
         headers={'Content-Disposition': 'attachment; filename="job_returns_data.csv"'},
     )
+    await audit.publish_action(
+        'job.export',
+        AuditResourceType.JOBS,
+        '/jobs/returns/csv',
+        category=AuditCategory.DATA_ACCESS,
+        body=body,
+        row_count=len(data.data),
+        fun=data.fun,
+    )
+    return response
 
 
 @router.get(

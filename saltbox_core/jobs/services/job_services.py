@@ -26,6 +26,7 @@ from saltbox_core.jobs.schemas.job_schemas import (
     JobTgtOnlySchema,
     JobUpdateSchema,
 )
+from saltbox_core.jobs.services import job_audit
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
@@ -202,6 +203,10 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
             raise JobCreateException(str(e)) from e
 
     async def __send_job_to_master(self, data: JobCreateSchema, extra_pillarenv: list[str] | None = None) -> None:
+        if data.fun in self.SALT_FUNCS_TO_ADD_PILLARENV:
+            data.kwarg = data.kwarg or {}
+            data.kwarg['pillarenv'] = ','.join(['base', *(extra_pillarenv or [])])
+
         job_salt_data: dict[str, Any] = {
             'jid': data.jid,
             'tgt': data.tgt,
@@ -210,20 +215,6 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
             'arg': data.arg,
             'kwarg': data.kwarg,
         }
-
-        if data.fun in self.SALT_FUNCS_TO_ADD_PILLARENV:
-            if not data.kwarg:
-                data.kwarg = {}
-
-            pillarenv = ['base']
-
-            if extra_pillarenv:
-                pillarenv.extend(extra_pillarenv)
-
-            if job_salt_data['kwarg'] is None:
-                job_salt_data['kwarg'] = {}
-
-            job_salt_data['kwarg']['pillarenv'] = ','.join(pillarenv)
 
         await self.rdb.rpush(
             JOBS_TO_CREATE_SET_NAME.format(master_id=data.salt_master),
@@ -255,6 +246,8 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
 
         if data.status == JobStatus.starting:
             await self.__send_job_to_master(data=data, extra_pillarenv=extra_pillarenv)
+            if data.source.type == 'rest':
+                await job_audit.publish_create(data, job_id)
 
         if isinstance(notify, bool) and notify:
             await self._notify(obj_id=job_id, action='create', session=session)
