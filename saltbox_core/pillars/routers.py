@@ -2,7 +2,6 @@ from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, Response, status
 
-# from saltbox_core.config import logger
 from saltbox_core.pillars.schemas import (
     PillarCreateRequestSchema,
     PillarCreateSchema,
@@ -12,14 +11,32 @@ from saltbox_core.pillars.schemas import (
     PillarTgtType,
     PillarUpdateSchema,
     PillarWithTgtInfoSchema,
+    ReadOnlyFieldsMixin,
 )
 from saltbox_core.pillars.services.pillar import PillarService, get_pillar_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
+from saltbox_sdk.event_bus.schemas import AuditResourceType
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user, get_opa_query
 
 router = APIRouter(prefix='/pillars', tags=['Pillars'])
+
+
+async def _audit_pillar(action: str, pid: PyObjectId, pillar: ReadOnlyFieldsMixin) -> None:
+    if pillar.tgt_type == PillarTgtType.TASK_TPL:
+        return
+    await audit.publish_action(
+        f'pillar.{action}',
+        AuditResourceType.PILLARS,
+        '/pillars',
+        pid,
+        name=pillar.name,
+        is_secret=pillar.is_secret,
+        tgt_type=pillar.tgt_type,
+        tgt_id=str(pillar.tgt_id) if pillar.tgt_id else None,
+    )
 
 
 @router.post(
@@ -39,7 +56,9 @@ async def pillar_create(
     pillar_create = PillarCreateSchema(**pillar.model_dump(), created_by=user)
 
     pillar_id = await pillar_service.create(data=pillar_create)
-    return await pillar_service.get(query=pillar_id)
+    saved = await pillar_service.get(query=pillar_id)
+    await _audit_pillar('create', pillar_id, saved)
+    return saved
 
 
 @router.post(
@@ -86,7 +105,9 @@ async def pillar_update(
     pillar_service: Annotated[PillarService, Depends(get_pillar_service)],
 ) -> PillarModel:
     pillar_id = await pillar_service.update(query={'_id': pid}, data=pillar)
-    return await pillar_service.get(query=pillar_id)
+    saved = await pillar_service.get(query=pillar_id)
+    await _audit_pillar('update', pillar_id, saved)
+    return saved
 
 
 @router.delete(
@@ -101,5 +122,7 @@ async def pillar_delete(
     pid: PyObjectId,
     pillar_service: Annotated[PillarService, Depends(get_pillar_service)],
 ) -> Response:
-    await pillar_service.delete(query={'_id': pid})
+    pillar = await pillar_service.get(query=pid, projection_model=ReadOnlyFieldsMixin)
+    if await pillar_service.delete(query={'_id': pid}):
+        await _audit_pillar('delete', pid, pillar)
     return Response(status_code=status.HTTP_204_NO_CONTENT)

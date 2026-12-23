@@ -9,6 +9,7 @@ from saltbox_core.minion_collections.routers import extra_data, minion
 from saltbox_core.minion_collections.schemas.extra_data_category import ExtraDataCategoryModel
 from saltbox_core.minion_collections.schemas.minion import MinionModel
 from saltbox_core.pillars import routers as pillars
+from saltbox_core.pillars.repository import PillarRepository
 from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.fastapi_utils.middlewares import AuditContextMiddleware
@@ -93,6 +94,30 @@ def test_job_export(api, mocker):
     event = publish.await_args.args[0]
     assert (event.action, event.category) == ('job.export', 'data_access')
     assert event.details == {'query': query, 'row_count': 1, 'fun': 'test.ping'}
+
+
+@pytest.mark.parametrize(('target', 'secret'), [('task', False), ('task', True), ('task_tpl', False)])
+def test_pillar_audit(api, mocker, mocked_db, target, secret):
+    client, publish = api
+    crypto = mocker.Mock()
+    crypto.encrypt_if_needed.side_effect = lambda data: data.value
+    crypto.is_encrypted.return_value = secret
+    service = pillars.PillarService(PillarRepository(mocked_db), mocker.Mock(), mocker.Mock(), crypto)
+    client.app.dependency_overrides[pillars.get_pillar_service] = lambda: service
+    metadata = {'name': 'region', 'tgt_type': target, 'tgt_id': str(PyObjectId()), 'is_secret': secret}
+    response = client.post('/pillars', json={**metadata, 'value': 'north'})
+    assert response.status_code == 200
+    pid = response.json()['id']
+    if not secret:
+        assert client.put(f'/pillars/{pid}', json={'value': 'south'}).status_code == 200
+    assert client.delete(f'/pillars/{pid}').status_code == 204
+    if target == 'task_tpl':
+        publish.assert_not_awaited()
+        return
+    events = [call.args[0] for call in publish.await_args_list]
+    expected = ['pillar.create', 'pillar.delete'] if secret else ['pillar.create', 'pillar.update', 'pillar.delete']
+    assert [event.action for event in events] == expected
+    assert all(event.details == metadata and event.resource_id == pid for event in events)
 
 
 @pytest.fixture
