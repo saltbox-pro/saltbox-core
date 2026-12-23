@@ -21,9 +21,14 @@ from saltbox_core.salt.schemas.salt_keys import (
     SaltKeyActionEnum,
     SaltKeyMinion,
     SaltKeyMinionWithStatus,
+    SaltKeySetStatusRequestBody,
+    SaltKeySetStatusToAllRequestBody,
     SaltKeyToUpdateStatusEnum,
     SaltKeyUpdateResultSchema,
 )
+from saltbox_core.utilities import audit
+from saltbox_sdk.event_bus.schemas import AuditResourceType, AuditStatus
+from saltbox_sdk.fastapi_utils.middlewares import get_audit_ctx
 
 
 class SaltKeysService:
@@ -131,16 +136,26 @@ class SaltKeysService:
             for salt_master_obj in masters_objs:
                 messages_to_masters.append(CoreMessageBase(master=salt_master_obj.master_id))
 
-        tasks: list[asyncio.Task] = []
-
-        for message_to_master in messages_to_masters:
-            tasks.append(
-                asyncio.create_task(
-                    self._send_action_on_salt_key_to_master(message=message_to_master, message_tag=message_tag)
-                )
+        replies = await asyncio.gather(
+            *(self._send_action_on_salt_key_to_master(message, message_tag) for message in messages_to_masters)
+        )
+        result = await self._parse_action_result(replies, action)
+        if messages_to_masters and get_audit_ctx() is not None:
+            timed_out = [
+                message.master for message, reply in zip(messages_to_masters, replies, strict=True) if reply is None
+            ]
+            await audit.publish_action(
+                f'salt_key.{action}' if minions is not None else f'salt_key.{action}_all',
+                AuditResourceType.SALT,
+                '/salt/keys',
+                body=SaltKeySetStatusRequestBody(minions=minions)
+                if minions is not None
+                else SaltKeySetStatusToAllRequestBody(masters=masters or []),
+                status=AuditStatus.FAILURE if len(timed_out) == len(replies) else AuditStatus.SUCCESS,
+                stage='requested',
+                timed_out_masters=timed_out,
             )
-
-        return await self._parse_action_result(results_from_masters=await asyncio.gather(*tasks), action=action)
+        return result
 
     async def accept_keys(self, minions: list[SaltKeyMinion]) -> SaltKeyUpdateResultSchema:
         return await self._action_on_salt_key(action=SaltKeyActionEnum.accept, minions=minions)
