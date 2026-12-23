@@ -71,16 +71,8 @@ class TemplateResultSchema(IDMixin):
     version: int
 
 
-class TemplateIdentitySchema(IDMixin):
+class TemplateViewSchema(IDMixin):
     path: str
-
-    @computed_field  # type: ignore[prop-decorator]
-    @property
-    def name(self) -> str:
-        return TemplatePath.from_description(self.path).name
-
-
-class TemplateViewSchema(TemplateIdentitySchema):
     # The SDK projects dotted aliases. MongoDB returns those values nested under meta.
     fun: str = Field(alias='meta.fun', validation_alias=AliasPath('meta', 'fun'), serialization_alias='fun')
     title: str | dict[str, str] | None = Field(
@@ -96,8 +88,19 @@ class TemplateViewSchema(TemplateIdentitySchema):
         default=None, alias='meta.i18n', validation_alias=AliasPath('meta', 'i18n'), serialization_alias='i18n'
     )
 
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def name(self) -> str:
+        return TemplatePath.from_description(self.path).name
 
-class TemplateDetailSchema(TemplateIdentitySchema):
+
+class TemplateDetailSchema(IDMixin):
+    path: str
     meta: dict[str, Any]
     sls_content: str | None
     version: int
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def name(self) -> str:
+        return TemplatePath.from_description(self.path).name

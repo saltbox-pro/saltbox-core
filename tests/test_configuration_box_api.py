@@ -606,15 +606,22 @@ def test_template_lifecycle_keeps_id_and_versions_the_pair_once(client):
     assert client.get(url).status_code == 404
 
 
-def test_template_list_returns_all_translations_and_keeps_full_metadata_in_detail(client):
+@pytest.mark.parametrize(
+    'display_fields',
+    [
+        {
+            'title': {'ru': 'Сообщение', 'en': 'Message'},
+            'description': 'Display a message',
+            'i18n': {'ru': {'text': 'Текст'}, 'en': {'text': 'Text'}},
+        },
+        {'title': '', 'description': {}, 'i18n': {}},
+    ],
+    ids=['translations', 'explicit-empty'],
+)
+def test_template_list_preserves_display_fields_and_keeps_full_metadata_in_detail(client, display_fields):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     templates = f'{PREFIX}/{source_id}/templates'
-    summary = {
-        'fun': 'state.apply',
-        'title': {'ru': 'Сообщение', 'en': 'Message'},
-        'description': 'Display a message',
-        'i18n': {'ru': {'text': 'Текст'}, 'en': {'text': 'Text'}},
-    }
+    summary = {'fun': 'state.apply', **display_fields}
     meta = {**summary, 'json_schema': {'type': 'object'}, 'ui_schema': {'order': ['text']}, 'custom': [1, 2]}
     body = {'directory': 'demo/message', 'file_name': 'init', 'meta': meta, 'sls_raw': 'message'}
     created = client.post(templates, json=body, headers={'If-Match': '0'}).json()
