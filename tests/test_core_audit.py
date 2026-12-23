@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from saltbox_core.jobs.routers import jobs_router as jobs
 from saltbox_core.jobs.services.job_return_service import JobReturnService
+from saltbox_core.minion_collections.repositories.extra_data_category import ExtraDataCategoryRepository
 from saltbox_core.minion_collections.routers import extra_data, minion
 from saltbox_core.minion_collections.schemas.extra_data_category import ExtraDataCategoryModel
 from saltbox_core.minion_collections.schemas.minion import MinionModel
@@ -95,6 +96,48 @@ def test_job_export(api, mocker):
 
 
 @pytest.fixture
+def category_api(api, mocker, mocked_db):
+    client, publish = api
+    service = extra_data.ExtraDataCategoryService(
+        ExtraDataCategoryRepository(mocked_db), extra_data_service=mocker.AsyncMock()
+    )
+    client.app.dependency_overrides[extra_data.get_extra_data_category_service] = lambda: service
+    return client, publish, service
+
+
+def test_extra_data_category_and_fields(category_api):
+    client, publish, _ = category_api
+    url = '/extra-data/categories/manual/notes'
+    assert client.post('/extra-data/categories', json={'name': 'notes', 'type': 'static'}).status_code == 200
+    assert client.patch(url, json={'icon': 'note'}).status_code == 200
+    assert client.post(f'{url}/fields', json={'name': 'text', 'type': 'str'}).status_code == 200
+    assert client.post(f'{url}/fields/order', json={'field_names': ['text']}).status_code == 200
+    assert client.delete(f'{url}/fields/text').status_code == 200
+    assert client.delete(url).status_code == 204
+    events = [call.args[0] for call in publish.await_args_list]
+    assert [event.action for event in events] == [
+        'extra_data.category.create',
+        'extra_data.category.update',
+        'extra_data.field.create',
+        'extra_data.field.order',
+        'extra_data.field.delete',
+        'extra_data.category.delete',
+    ]
+    assert all(event.resource_path == url and event.subject_id == 'operator' for event in events)
+    assert events[1].details == {'icon': 'note'}
+    assert events[3].details == {'field_names': ['text']}
+
+
+def test_category_create_is_audited_before_readback(category_api, mocker):
+    client, publish, service = category_api
+    mocker.patch.object(service, 'get', side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        client.post('/extra-data/categories', json={'name': 'notes', 'type': 'static'})
+    publish.assert_awaited_once()
+    assert publish.await_args.args[0].action == 'extra_data.category.create'
+
+
+@pytest.fixture
 def data_api(api, mocker):
     client, publish = api
     categories = mocker.AsyncMock()
@@ -115,10 +158,54 @@ def data_api(api, mocker):
     return client, publish, items, minions
 
 
+def test_extra_data_items(data_api):
+    client, publish, items, _ = data_api
+    mid, iid = str(PyObjectId()), str(PyObjectId())
+    ref = {'category_source': 'manual', 'category_name': 'notes'}
+    row = {'_id': iid, 'minion_id': mid, 'updated_at': utc_now(), 'is_system': False, 'data': {'text': 'example'}}
+    items.add_items.return_value = [row]
+    items.update_item.return_value = row
+    url = '/extra-data/items'
+    assert (
+        client.post(url, json={**ref, 'minion_ids': [mid, str(PyObjectId())], 'data': row['data']}).status_code == 200
+    )
+    params = {**ref, 'minion_id': mid}
+    assert client.put(f'{url}/{iid}', json={**params, 'data': row['data']}).status_code == 200
+    assert client.delete(f'{url}/{iid}', params=params).status_code == 204
+    create, update, delete = [call.args[0] for call in publish.await_args_list]
+    assert [create.action, update.action, delete.action] == [
+        'extra_data.item.create',
+        'extra_data.item.update',
+        'extra_data.item.delete',
+    ]
+    assert create.details['minion_ids'] == [mid]
+    assert create.details['item_ids'] == [iid]
+    assert create.resource_id == update.resource_id == delete.resource_id == iid
+    assert delete.details == params
+
+
+def test_extra_data_import(data_api):
+    client, publish, items, _ = data_api
+    items.import_items.return_value = extra_data.ExtraDataImportResponseSchema(
+        minions_count=1, created_minions_count=0, items_count=2, skipped_rows=[3]
+    )
+    data = {'category_source': 'manual', 'category_name': 'notes', 'collection_slug': 'root', 'mode': 'append'}
+    response = client.post('/extra-data/items/import', data=data, files={'file': ('notes.csv', b'example')})
+    assert response.status_code == 200
+    event = publish.await_args.args[0]
+    assert event.action == 'extra_data.import'
+    assert event.details['items_count'] == 2
+    assert event.details['skipped_rows_count'] == 1
+    assert 'example' not in event.model_dump_json()
+
+
 @pytest.mark.parametrize(
     'path',
     [
         '/minions/export',
+        '/extra-data/items/by-minion/export',
+        '/extra-data/items/by-collection/export',
+        '/extra-data/items/export',
     ],
 )
 def test_streaming_export(data_api, mocker, path):
@@ -164,3 +251,12 @@ def test_minion_update(data_api):
     with pytest.raises(ValueError):
         client.patch(url, json={'minion_id': 'other'})
     publish.assert_not_awaited()
+
+
+def test_publish_timeout_does_not_repeat_delete(data_api):
+    client, publish, items, _ = data_api
+    publish.side_effect = TimeoutError
+    params = {'category_source': 'manual', 'category_name': 'notes', 'minion_id': str(PyObjectId())}
+    assert client.delete(f'/extra-data/items/{PyObjectId()}', params=params).status_code == 204
+    items.delete_item.assert_awaited_once()
+    publish.assert_awaited_once()

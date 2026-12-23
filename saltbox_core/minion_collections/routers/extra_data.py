@@ -1,4 +1,4 @@
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, File, Form, Query, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
@@ -40,9 +40,11 @@ from saltbox_core.minion_collections.services.extra_data_category import (
     get_extra_data_category_service,
 )
 from saltbox_core.minion_collections.services.minion import MinionService, get_minion_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
+from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType
 from saltbox_sdk.exceptions import SaltBoxValidationException
 from saltbox_sdk.fastapi_utils.csv_export import csv_response
 
@@ -55,6 +57,12 @@ CollectionServiceDep = Annotated[CollectionService, Depends(get_collection_servi
 
 
 # Categories
+
+
+async def _audit_category(action: str, source: str, name: str, **details: Any) -> None:
+    await audit.publish_action(
+        f'extra_data.{action}', AuditResourceType.EXTRA_DATA, '/extra-data/categories', f'{source}/{name}', **details
+    )
 
 
 @router.post(
@@ -95,6 +103,7 @@ async def extra_data_category_create(
         **item.model_dump(), source='manual', is_system=False, is_manual_data_allowed=True
     )
     category_id = await category_service.create(data=data)
+    await _audit_category('category.create', data.source, data.name, body=item)
 
     return await category_service.get(query=category_id)
 
@@ -115,6 +124,7 @@ async def extra_data_category_update(
 ) -> ExtraDataCategoryModel:
     query = {'source': source, 'name': name}
     await category_service.update(query=query, data=item)
+    await _audit_category('category.update', source, name, body=item)
 
     return await category_service.get(query=query)
 
@@ -133,7 +143,8 @@ async def extra_data_category_delete(
     name: str,
     category_service: ExtraDataCategoryServiceDep,
 ) -> Response:
-    await category_service.delete(query={'source': source, 'name': name})
+    if await category_service.delete(query={'source': source, 'name': name}):
+        await _audit_category('category.delete', source, name)
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -153,6 +164,7 @@ async def extra_data_category_field_create(
     category_service: ExtraDataCategoryServiceDep,
 ) -> ExtraDataCategoryModel:
     await category_service.add_field(source, name, field)
+    await _audit_category('field.create', source, name, body=field)
 
     return await category_service.get(query={'source': source, 'name': name})
 
@@ -172,6 +184,7 @@ async def extra_data_category_field_delete(
     category_service: ExtraDataCategoryServiceDep,
 ) -> ExtraDataCategoryModel:
     await category_service.delete_field(source, name, field_name)
+    await _audit_category('field.delete', source, name, field_name=field_name)
 
     return await category_service.get(query={'source': source, 'name': name})
 
@@ -191,11 +204,25 @@ async def extra_data_category_fields_order(
     category_service: ExtraDataCategoryServiceDep,
 ) -> ExtraDataCategoryModel:
     await category_service.set_fields_order(source, name, body.field_names)
+    await _audit_category('field.order', source, name, body=body)
 
     return await category_service.get(query={'source': source, 'name': name})
 
 
 # Items
+
+
+async def _audit_export(
+    path: str, body: MinionExtraDataQueryBody | CollectionExtraDataQueryBody | ExtraDataExportBody
+) -> None:
+    await audit.publish_action(
+        'extra_data.export',
+        AuditResourceType.EXTRA_DATA,
+        path,
+        category=AuditCategory.DATA_ACCESS,
+        body=body,
+        stage='requested',
+    )
 
 
 @router.post(
@@ -291,7 +318,9 @@ async def extra_data_items_by_minion_export(
     )
     columns = [(field.name, field.name) for field in category.fields] + [('updated_at', 'updated_at')]
 
-    return csv_response(columns, rows, ['extra_data', category.source, category.name, minion.minion_id])
+    response = csv_response(columns, rows, ['extra_data', category.source, category.name, minion.minion_id])
+    await _audit_export('/extra-data/items/by-minion/export', body)
+    return response
 
 
 @router.post(
@@ -323,7 +352,9 @@ async def extra_data_items_by_collection_export(
     )
     columns = [(name, name) for name in category.category_fields] + [('minions_count', '_minions_count')]
 
-    return csv_response(columns, rows, ['extra_data', category.source, category.name, collection.slug or ''])
+    response = csv_response(columns, rows, ['extra_data', category.source, category.name, collection.slug or ''])
+    await _audit_export('/extra-data/items/by-collection/export', body)
+    return response
 
 
 @router.post(
@@ -357,7 +388,9 @@ async def extra_data_items_export(
         ('updated_at', 'updated_at'),
     ]
 
-    return csv_response(columns, rows, ['extra_data', category.source, category.name, collection.slug or ''])
+    response = csv_response(columns, rows, ['extra_data', category.source, category.name, collection.slug or ''])
+    await _audit_export('/extra-data/items/export', body)
+    return response
 
 
 @router.post(
@@ -394,7 +427,7 @@ async def extra_data_items_import(
         msg = 'CSV file must be UTF-8 encoded'
         raise SaltBoxValidationException(msg) from None
 
-    return await extra_data_service.import_items(
+    result = await extra_data_service.import_items(
         category,
         content,
         query=collection.full_query,
@@ -402,6 +435,21 @@ async def extra_data_items_import(
         on_unknown_minion=on_unknown_minion,
         master_ids=master_ids,
     )
+    await audit.publish_action(
+        'extra_data.import',
+        AuditResourceType.EXTRA_DATA,
+        '/extra-data/items/import',
+        collection_slug=collection_slug,
+        category_source=category_source,
+        category_name=category_name,
+        mode=mode,
+        on_unknown_minion=on_unknown_minion,
+        minions_count=result.minions_count,
+        created_minions_count=result.created_minions_count,
+        items_count=result.items_count,
+        skipped_rows_count=len(result.skipped_rows),
+    )
+    return result
 
 
 @router.post(
@@ -421,9 +469,22 @@ async def extra_data_item_create(
 
     created_items = await extra_data_service.add_items(category, item.minion_ids, item.data, is_system=False)
 
-    return ExtraDataItemsCreateResponseSchema.model_validate(
+    result = ExtraDataItemsCreateResponseSchema.model_validate(
         {'minions_count': len(created_items), 'items': created_items}
     )
+    if result.items:
+        await audit.publish_action(
+            'extra_data.item.create',
+            AuditResourceType.EXTRA_DATA,
+            '/extra-data/items',
+            result.items[0].id if len(result.items) == 1 else None,
+            category_source=item.category_source,
+            category_name=item.category_name,
+            minion_ids=[str(row.minion_id) for row in result.items],
+            item_ids=[str(row.id) for row in result.items],
+            data=result.items[0].data,
+        )
+    return result
 
 
 @router.put(
@@ -444,7 +505,18 @@ async def extra_data_item_update(
 
     updated_item = await extra_data_service.update_item(category, item.minion_id, item_id, item.data)
 
-    return ExtraDataItemSchema.model_validate(updated_item)
+    result = ExtraDataItemSchema.model_validate(updated_item)
+    await audit.publish_action(
+        'extra_data.item.update',
+        AuditResourceType.EXTRA_DATA,
+        '/extra-data/items',
+        item_id,
+        category_source=item.category_source,
+        category_name=item.category_name,
+        minion_id=str(result.minion_id),
+        data=result.data,
+    )
+    return result
 
 
 @router.delete(
@@ -466,5 +538,14 @@ async def extra_data_item_delete(
 ) -> Response:
     category = await category_service.get_manual_data_category(category_source, category_name)
     await extra_data_service.delete_item(category, minion_id, item_id)
+    await audit.publish_action(
+        'extra_data.item.delete',
+        AuditResourceType.EXTRA_DATA,
+        '/extra-data/items',
+        item_id,
+        category_source=category_source,
+        category_name=category_name,
+        minion_id=str(minion_id),
+    )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
