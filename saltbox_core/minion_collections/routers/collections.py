@@ -23,15 +23,18 @@ from saltbox_core.minion_collections.schemas.collection import (
     CollectionUpdateSchema,
 )
 from saltbox_core.minion_collections.schemas.collection_membership import CollectionCountStatistics, StatisticsInterval
+from saltbox_core.minion_collections.services import collection_audit
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
 from saltbox_core.minion_collections.utils.membership_statistics import build_points, sample_times
 from saltbox_core.tasks.schemas.policy.policy import PolicyForCollectionSchema
 from saltbox_core.tasks.services.policy.policy import PolicyService, get_policy_service
+from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user, get_opa_query
 from saltbox_sdk.utilities.helpers import utc_now
+from saltbox_sdk.utilities.tree import iter_bfs
 
 DEFAULT_TIMEZONE = TimeZoneName('UTC')
 
@@ -189,7 +192,9 @@ async def collection_create(
     creation_data['owner_id'] = user.sub
 
     collection_id = await collection_service.create(CollectionCreateSchema.model_validate(creation_data))
-    return await collection_service.get(query=collection_id)
+    created = await collection_service.get(query=collection_id)
+    await collection_audit.publish('create', created.id, created.slug, created)
+    return created
 
 
 @router.put(
@@ -206,6 +211,7 @@ async def collection_update(
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> CollectionDetailSchema:
     response = await collection_service.update_by_slug(slug, collection)
+    await collection_audit.publish('update', response.id, slug, response)
     # TODO (a.baikov): Add allowed actions to response
     return CollectionDetailSchema(**response.model_dump(exclude={'id'}), _id=response.id)
 
@@ -228,12 +234,15 @@ async def collection_move(
         parent_id=collection_move_data.parent_id,
         insert_before_id=collection_move_data.insert_before_id,
     )
-
-    return await collection_service.get_tree(
+    tree = await collection_service.get_tree(
         query=opa_query,
         projection_model=CollectionTreeNodeSchema,
         sort=CollectionService.TREE_SORT,
     )
+    target_id = collection_move_data.target_id
+    title = next((node.title for node in iter_bfs(tree, lambda node: node.children) if node.id == target_id), None)
+    await collection_audit.publish('move', target_id, 'move', collection_move_data, title=title)
+    return tree
 
 
 @router.delete(
@@ -250,7 +259,14 @@ async def collection_delete(
     slug: str,
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> Response:
-    await collection_service.delete_by_slug(slug)
+    async with get_mongo_session_with_transaction() as session:
+        collection = await collection_service.get_by_slug(
+            slug, projection_model=CollectionFlatListItemSchema, session=session
+        )
+        deleted = await collection_service.delete_by_slug(slug, session=session)
+
+    if deleted:
+        await collection_audit.publish('delete', collection.id, slug, title=collection.title)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
