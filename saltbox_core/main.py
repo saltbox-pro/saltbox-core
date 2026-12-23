@@ -13,7 +13,6 @@ from saltbox_core.configuration_boxes.routers.template import router as configur
 from saltbox_core.jobs.routers.jobs_router import router as jobs_router
 from saltbox_core.masters.routers.master_route import router as masters_router
 from saltbox_core.masters.routers.system_route import router as system_router
-from saltbox_core.masters.services.configuration_audit import audit_lifespan
 from saltbox_core.minion_collections.routers.collections import router as collections_router
 from saltbox_core.minion_collections.routers.extra_data import router as extra_data_router
 from saltbox_core.minion_collections.routers.filters import router as filters_router
@@ -28,6 +27,7 @@ from saltbox_core.task_templates.routers.template import router as task_template
 from saltbox_core.tasks.routers.policy import router as policy_router
 from saltbox_core.tasks.routers.task import router as task_router
 from saltbox_core.tkq import broker, shutdown_broker, startup_broker
+from saltbox_core.utilities.audit import audit_lifespan
 from saltbox_core.utilities.httpx_client import HttpxClientSingletoneFactory
 from saltbox_core.utilities.redis_cache import CustomRedisCache
 from saltbox_sdk.db.mongo.config import reset_mongo_client

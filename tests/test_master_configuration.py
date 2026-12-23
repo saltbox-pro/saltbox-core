@@ -16,12 +16,14 @@ from saltbox_bridge_messages import (
     SshPubKeyModel,
     get_pending_parameters,
 )
+from saltbox_core.config import logger
 from saltbox_core.masters.exceptions import ConfigurationExchangeException, InvalidConfigurationException
 from saltbox_core.masters.schemas.configuration import ConfigurationUpdateRequestSchema
 from saltbox_core.masters.schemas.master_schemas import MasterCreateSchema
-from saltbox_core.masters.services import configuration_audit as audit
+from saltbox_core.masters.services.configuration_audit import differences
 from saltbox_core.masters.services.configuration_operations import ConfigurationOperations, build_target
 from saltbox_core.masters.services.master_service import get_master_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.schemas_base import UserShort
 
 
@@ -285,8 +287,8 @@ def test_audit_distinguishes_null_from_missing_and_scopes_user_changes():
         {'section': 'bridge', 'name': 'expire', 'before': 0, 'after': None, 'override': 'added'},
         {'section': 'custom', 'name': 'state_output_diff', 'after': 'false', 'override': 'added'},
     ]
-    assert audit.differences(before, after, external=False) == changes
-    assert audit.differences(before, after, external=True) == [
+    assert differences(before, after, external=False) == changes
+    assert differences(before, after, external=True) == [
         {'section': 'salt', 'name': 'auto_accept', 'after': True},
         *changes,
     ]
@@ -676,7 +678,7 @@ async def test_audit_outage_does_not_repeat_or_undo_a_save(controller, locks, mo
     name = master.master_id
     await service.record_configuration(await service.get_configuration_card(name), snapshot(), locks)
     audit.broker.connect.side_effect = OSError('private-marker')
-    warning = mocker.patch.object(audit.logger, 'warning')
+    warning = mocker.patch.object(logger, 'warning')
     send = mocker.patch(
         'saltbox_core.masters.services.configuration_operations.exchange',
         return_value=SimpleNamespace(result='saved', snapshot=snapshot(saved=120)),

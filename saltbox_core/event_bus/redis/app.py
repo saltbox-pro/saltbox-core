@@ -19,7 +19,6 @@ from saltbox_core.jobs.repositories.job_return_repository import JobReturnReposi
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.jobs.services.job_services import JobService, get_job_service
 from saltbox_core.masters.repositories.master_repository import MasterRepository, get_master_repository
-from saltbox_core.masters.services.configuration_audit import audit_lifespan
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository, get_collection_repository
 from saltbox_core.minion_collections.repositories.extra_data import get_extra_data_repository
@@ -34,6 +33,7 @@ from saltbox_core.pillars.services.pillar_crypto import PillarCryptoService, get
 from saltbox_core.task_templates.repositories.template import get_task_template_repository
 from saltbox_core.task_templates.services.template import get_task_tpl_service
 from saltbox_core.tkq import shutdown_broker, startup_broker
+from saltbox_core.utilities.audit import audit_lifespan
 from saltbox_sdk.config.redis_config import REDIS_SETTINGS
 from saltbox_sdk.db.mongo.config import get_mongo_db, reset_mongo_client
 
