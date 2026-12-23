@@ -5,6 +5,8 @@ from fastapi.testclient import TestClient
 from saltbox_core.jobs.routers import jobs_router as jobs
 from saltbox_core.jobs.services.job_return_service import JobReturnService
 from saltbox_core.minion_collections.routers import extra_data, minion
+from saltbox_core.minion_collections.schemas.extra_data_category import ExtraDataCategoryModel
+from saltbox_core.minion_collections.schemas.minion import MinionModel
 from saltbox_core.pillars import routers as pillars
 from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
@@ -90,3 +92,75 @@ def test_job_export(api, mocker):
     event = publish.await_args.args[0]
     assert (event.action, event.category) == ('job.export', 'data_access')
     assert event.details == {'query': query, 'row_count': 1, 'fun': 'test.ping'}
+
+
+@pytest.fixture
+def data_api(api, mocker):
+    client, publish = api
+    categories = mocker.AsyncMock()
+    categories.get_by_id_or_source_and_name.return_value = ExtraDataCategoryModel(
+        _id=PyObjectId(), source='manual', name='notes', type='static', created=utc_now(), modified=utc_now()
+    )
+    collections = mocker.AsyncMock()
+    collections.get_by_slug.return_value = collections.get_by_id_or_slug.return_value = mocker.Mock(
+        slug='root', full_query={}
+    )
+    items = mocker.AsyncMock()
+    minions = mocker.AsyncMock()
+    client.app.dependency_overrides[extra_data.get_collection_service] = lambda: collections
+    client.app.dependency_overrides[extra_data.get_extra_data_category_service] = lambda: categories
+    client.app.dependency_overrides[extra_data.get_extra_data_service] = lambda: items
+    client.app.dependency_overrides[minion.get_minion_service] = lambda: minions
+    client.app.dependency_overrides[minion.get_master_service] = lambda: mocker.AsyncMock()
+    return client, publish, items, minions
+
+
+@pytest.mark.parametrize(
+    'path',
+    [
+        '/minions/export',
+    ],
+)
+def test_streaming_export(data_api, mocker, path):
+    client, publish, items, minions = data_api
+
+    async def rows(*args, **kwargs):
+        yield {}
+
+    minions.get_export_columns.return_value = ['minion_id']
+    minions.get_in_collection.return_value = mocker.Mock(minion_id='m1', master='master')
+    minions.iter_export_rows = items.iter_minion_items = items.iter_grouped_items = rows
+    body = {'collection_slug': 'root'}
+    if path.startswith('/extra-data'):
+        body['category_id'] = str(PyObjectId())
+    if 'by-minion' in path:
+        body['minion_id'] = str(PyObjectId())
+    assert client.post(path, json=body).status_code == 200
+    event = publish.await_args.args[0]
+    assert (event.resource_path, event.category) == (path, 'data_access')
+    assert event.details == {**body, 'stage': 'requested'}
+
+
+def test_minion_update(data_api):
+    client, publish, _, minions = data_api
+    mid = PyObjectId()
+
+    def update_never_active(mid, collection, data):
+        data['modified'] = utc_now()
+
+    minions.update_never_active.side_effect = update_never_active
+    minions.get.return_value = MinionModel(
+        _id=mid, minion_id='renamed', master='master', grains={}, created=utc_now(), modified=utc_now()
+    )
+    url = f'/minions/{mid}?collection_slug=root'
+    assert client.patch(url, json={}).status_code == 200
+    publish.assert_not_awaited()
+    assert client.patch(url, json={'minion_id': 'renamed'}).status_code == 200
+    event = publish.await_args.args[0]
+    assert (event.action, event.resource_id) == ('minion.update', str(mid))
+    assert event.details == {'collection_slug': 'root', 'minion_id': 'renamed'}
+    publish.reset_mock()
+    minions.update_never_active.side_effect = ValueError
+    with pytest.raises(ValueError):
+        client.patch(url, json={'minion_id': 'other'})
+    publish.assert_not_awaited()

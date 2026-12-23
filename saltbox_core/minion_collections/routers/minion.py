@@ -18,6 +18,7 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionMergeBody,
     MinionsActions,
     MinionShortSchema,
+    MinionTgtOnlySchema,
     MinionUpdateRequestSchema,
 )
 from saltbox_core.minion_collections.services.collection import CollectionService, get_collection_service
@@ -26,10 +27,12 @@ from saltbox_core.monitoring.deps import history_window
 from saltbox_core.monitoring.schemas.periods import History, HistoryWindowSchema
 from saltbox_core.tasks.schemas.policy.minion import MinionPolicyGroupSchema
 from saltbox_core.tasks.services.policy.minion import PolicyMinionService, get_policy_minion_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
 from saltbox_sdk.db.schemas_base import PaginatedResponse, UserShort
 from saltbox_sdk.discovery_client.schemas import GatewayEndpointConfig
+from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType
 from saltbox_sdk.exceptions import ObjectNotFoundException
 from saltbox_sdk.fastapi_utils.csv_export import csv_response
 from saltbox_sdk.fastapi_utils.dependencies import get_current_user
@@ -86,6 +89,7 @@ async def minion_create(
         MinionCreateSchema(minion_id=body.minion_id, master=master.master_id, grains=GrainsSchema())
     )
     minion = await minion_service.get(query=minion_id)
+    await audit.publish_action('minion.create', AuditResourceType.MINION, '/minions', minion_id, body=body)
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -114,7 +118,16 @@ async def minions_export(
     columns = [(name, name) for name in await minion_service.get_export_columns(query)]
     rows = minion_service.iter_export_rows(query, skip=body.skip, limit=body.limit, sort=body.sort)
 
-    return csv_response(columns, rows, ['minions', collection.slug or ''])
+    response = csv_response(columns, rows, ['minions', collection.slug or ''])
+    await audit.publish_action(
+        'minion.export',
+        AuditResourceType.MINION,
+        '/minions/export',
+        category=AuditCategory.DATA_ACCESS,
+        body=body,
+        stage='requested',
+    )
+    return response
 
 
 @router.get(
@@ -249,8 +262,13 @@ async def minion_update(
     if body.master:
         await master_service.get_by_master_id(body.master)
 
-    await minion_service.update_never_active(mid, collection, data)
+    await minion_service.update_never_active(mid, collection, data.copy())
     minion = await minion_service.get(query=mid)
+    if data:
+        data.setdefault('minion_id', minion.minion_id)
+        await audit.publish_action(
+            'minion.update', AuditResourceType.MINION, '/minions', mid, collection_slug=collection_slug, **data
+        )
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -281,6 +299,9 @@ async def minion_merge(
         )
 
     minion = await minion_service.get(query=body.target_id)
+    await audit.publish_action(
+        'minion.merge', AuditResourceType.MINION, '/minions', body.target_id, body=body, minion_id=minion.minion_id
+    )
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -303,11 +324,20 @@ async def minion_delete(
     collection = await collection_service.get_by_slug(collection_slug)
 
     try:
-        await minion_service.get_in_collection(mid, collection, projection_model=EmptyModel)
+        minion = await minion_service.get_in_collection(mid, collection, projection_model=MinionTgtOnlySchema)
     except ObjectNotFoundException:
         raise HTTPException(status_code=404, detail='Minion not found') from None
 
-    await minion_service.delete_by_ids([mid])
+    if await minion_service.delete_by_ids([mid]):
+        await audit.publish_action(
+            'minion.delete',
+            AuditResourceType.MINION,
+            '/minions',
+            mid,
+            collection_slug=collection_slug,
+            minion_id=minion.minion_id,
+            master=minion.master,
+        )
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -338,6 +368,15 @@ async def minion_bulk_delete(
         minion_ids.append(minion.id)
 
     deleted_count = await minion_service.delete_by_ids(minion_ids)
+    if deleted_count:
+        await audit.publish_action(
+            'minion.bulk_delete',
+            AuditResourceType.MINION,
+            '/minions',
+            collection_slug=body.collection_slug,
+            minions=[str(mid) for mid in minion_ids],
+            deleted_count=deleted_count,
+        )
 
     logger.debug(
         f'Deleted {deleted_count} minions from "{body.collection_slug}" collection '

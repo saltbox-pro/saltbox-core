@@ -15,6 +15,7 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionTgtOnlySchema,
 )
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import UserShort
 
@@ -83,14 +84,19 @@ def _refs(mocked_db):
 
 
 @pytest.mark.asyncio
-async def test_minion_delete(minion_service, collection_service, tiq_tasks, mocked_db):
+async def test_minion_delete(minion_service, collection_service, tiq_tasks, mocked_db, mocker):
     minion_id = await _create_minion(minion_service, 'm1')
     other_id = await _create_minion(minion_service, 'm2')
     _add_refs(mocked_db, minion_id, other_id)
 
     periods = mocked_db['availability_periods'].collection
     periods.insert_many([{'kind': 'minion', 'subject_id': oid} for oid in [minion_id, other_id]])
+    publish = mocker.patch.object(audit, 'publish')
     response = await minion_delete('root', minion_id, minion_service, collection_service)
+    event = publish.await_args.args[0]
+    assert event.action == 'minion.delete'
+    assert event.resource_id == str(minion_id)
+    assert event.details == {'collection_slug': 'root', 'minion_id': 'm1', 'master': 'master1'}
     assert [row['subject_id'] for row in periods.find()] == [other_id]
 
     assert response.status_code == status.HTTP_204_NO_CONTENT
@@ -112,7 +118,7 @@ async def test_minion_delete_outside_collection(minion_service, collection_servi
 
 
 @pytest.mark.asyncio
-async def test_minion_bulk_delete(minion_service, collection_service, mocked_db):
+async def test_minion_bulk_delete(minion_service, collection_service, mocked_db, mocker):
     first_id = await _create_minion(minion_service, 'm1')
     second_id = await _create_minion(minion_service, 'm2')
     kept_id = await _create_minion(minion_service, 'm3')
@@ -124,7 +130,12 @@ async def test_minion_bulk_delete(minion_service, collection_service, mocked_db)
     )
     user = UserShort(sub='sub', name='name', email='user@example.com')
 
+    publish = mocker.patch.object(audit, 'publish')
     response = await minion_bulk_delete(body, user, minion_service, collection_service)
+    event = publish.await_args.args[0]
+    assert event.action == 'minion.bulk_delete'
+    assert set(event.details['minions']) == {str(first_id), str(second_id)}
+    assert event.details['deleted_count'] == 2
 
     assert response.status_code == status.HTTP_204_NO_CONTENT
     assert await _minion_ids(minion_service) == {'m3', 'm4'}

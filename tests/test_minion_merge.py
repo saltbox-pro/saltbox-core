@@ -19,6 +19,7 @@ from saltbox_core.minion_collections.schemas.minion import (
     MinionModel,
 )
 from saltbox_core.minion_collections.services.minion import get_minion_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.exceptions import ObjectNotFoundException
 
@@ -337,12 +338,16 @@ async def test_merge_route_deletes_source_memberships(minion_service, collection
     collection_service = mocker.MagicMock()
     collection_service.get_by_slug = mocker.AsyncMock(return_value=collection)
 
+    publish = mocker.patch.object(audit, 'publish')
     minion = await minion_merge(
         MinionMergeBody(collection_slug='root', source_id=source_id, target_id=target_id),
         minion_service,
         collection_service,
     )
 
+    event = publish.await_args.args[0]
+    assert (event.action, event.resource_id) == ('minion.merge', str(target_id))
+    assert event.details['source_id'] == str(source_id)
     assert minion.id == target_id
     for collection_name in ('task_minions', 'policy_minions'):
         assert [doc['minion_inner_id'] for doc in mocked_db[collection_name].collection.find()] == [target_id]
