@@ -61,9 +61,21 @@ def test_salt_key_audit_records_request_even_with_partial_reply(client, path, ac
     assert event.action == f'salt_key.{action}'
     assert event.subject_id == 'operator'
     assert event.resource_type == 'salt'
+    assert event.resource_id is None
     assert event.resource_path == '/salt/keys'
     assert event.status == 'success'
     assert event.details == {**body, 'stage': 'requested', 'timed_out_masters': ['west']}
+
+
+@pytest.mark.parametrize('action', ['accept', 'reject', 'delete'])
+def test_single_key_history_includes_controller(client, action):
+    for master in ('east', 'west'):
+        salt_key.send_message_and_wait_response_to_master.return_value = {'master': master, 'minions': ['pc1']}
+        body = {'minions': [{'salt_master': master, 'minion_id': 'pc1'}]}
+        assert client.post(f'/salt/keys/{action}', json=body).is_success
+    events = [call.args[0] for call in audit.publisher.publish.await_args_list]
+    assert [event.resource_id for event in events] == ['east/pc1', 'west/pc1']
+    assert all(event.resource_path == '/salt/keys' for event in events)
 
 
 @pytest.mark.parametrize('path', ['accept', 'delete_all'])
@@ -79,6 +91,7 @@ def test_delete_without_replies_is_not_a_success(client):
     body = {'minions': [{'salt_master': 'east', 'minion_id': 'pc1'}]}
     assert client.post('/salt/keys/delete', json=body).status_code == 204
     event = audit.publisher.publish.await_args.args[0]
+    assert event.resource_id == 'east/pc1'
     assert event.status == 'failure'
     assert event.details == {**body, 'stage': 'requested', 'timed_out_masters': ['east']}
 
@@ -88,7 +101,11 @@ def test_service_error_does_not_publish_success(client):
     body = {'minions': [{'salt_master': 'east', 'minion_id': 'pc1'}]}
     with pytest.raises(RuntimeError, match='service unavailable'):
         client.post('/salt/keys/accept', json=body)
-    audit.publisher.publish.assert_not_awaited()
+    audit.publisher.publish.assert_awaited_once()
+    event = audit.publisher.publish.await_args.args[0]
+    assert (event.action, event.status) == ('salt_key.accept', 'failure')
+    assert event.resource_id == 'east/pc1'
+    assert event.details == {'error_type': 'RuntimeError'}
 
 
 @pytest.mark.asyncio

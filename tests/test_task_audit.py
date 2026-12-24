@@ -132,3 +132,30 @@ def test_audit_failure_does_not_break_run(api):
     publish.side_effect = TimeoutError
     assert client.post(f'{path}/{obj_id}/run').is_success
     publish.assert_awaited_once()
+
+
+def test_run_failure(api):
+    client, kind, path, obj_id, service, publish = api
+    service.run.side_effect = RuntimeError('private-value')
+    with pytest.raises(RuntimeError, match='private-value'):
+        client.post(f'{path}/{obj_id}/run')
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert (event.action, event.status, event.resource_id) == (f'{kind}.run', 'failure', str(obj_id))
+    assert event.details == {'error_type': 'RuntimeError'}
+
+
+@pytest.mark.parametrize('changed', [True, False])
+def test_run_readback_failure_preserves_outcome(api, changed):
+    client, kind, path, obj_id, service, publish = api
+    service.run.return_value = changed
+    service.get.side_effect = TimeoutError
+    with pytest.raises(TimeoutError):
+        client.post(f'{path}/{obj_id}/run')
+    service.run.assert_awaited_once()
+    if not changed:
+        publish.assert_not_awaited()
+        return
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert (event.action, event.status, event.resource_id) == (f'{kind}.run', 'success', str(obj_id))

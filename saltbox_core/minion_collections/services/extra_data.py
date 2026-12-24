@@ -23,6 +23,7 @@ from saltbox_core.minion_collections.schemas.filter import UniqueValuesResponse
 from saltbox_core.minion_collections.schemas.minion import GrainsSchema, MinionCreateSchema, MinionTgtOnlySchema
 from saltbox_core.minion_collections.utils.extra_data_csv import parse_import_csv
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
+from saltbox_core.utilities.audit import OperationResult
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId, SortOrder
 from saltbox_sdk.db.schemas_base import PaginatedResponse
@@ -330,7 +331,13 @@ class ExtraDataService(
         raise PermissionDeniedException(msg)
 
     async def update_item(
-        self, category: ExtraDataCategoryModel, minion_id: PyObjectId, item_id: PyObjectId, data: dict[str, Any]
+        self,
+        category: ExtraDataCategoryModel,
+        minion_id: PyObjectId,
+        item_id: PyObjectId,
+        data: dict[str, Any],
+        *,
+        audit_event: OperationResult | None = None,
     ) -> dict[str, Any]:
         data = self._clean_datas(
             category,
@@ -357,6 +364,8 @@ class ExtraDataService(
         if result.matched_count == 0:
             await self._raise_for_unchanged_item(category, minion_id, item_id)
 
+        if audit_event is not None:
+            audit_event.complete()
         item = await self._get_item(category, minion_id, item_id)
         if item is None:
             raise ObjectNotFoundException(obj_type='extra_data_item', query={'_id': item_id})

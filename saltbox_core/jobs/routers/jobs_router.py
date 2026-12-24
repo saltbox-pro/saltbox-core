@@ -129,11 +129,9 @@ async def job_set_ttl(
     body: Annotated[JobSetTtlBody, Body()],
     job_service: Annotated[JobService, Depends(get_job_service)],
 ) -> JobSetTtlResponse:
-    result = await job_service.set_ttl(job_id=body.job_id, ttl=body.ttl, minions=body.minions)
-    if not body.minions or result.minions:
-        await audit.publish_action(
-            'job.set_ttl', AuditResourceType.JOBS, '/jobs', body.job_id, body=result, ttl=body.ttl
-        )
+    async with audit.operation('job.set_ttl', AuditResourceType.JOBS, '/jobs', body.job_id, ttl=body.ttl) as event:
+        result = await job_service.set_ttl(job_id=body.job_id, ttl=body.ttl, minions=body.minions, audit_event=event)
+        event.body = result
     return result
 
 
@@ -232,31 +230,26 @@ async def job_returns_csv(
     if not sort:
         sort = {'minion_id': SortOrder.ASC}
 
-    data = await job_return_service.get_data_list(
-        query=query,
-        sort=sort,
-    )
+    async with audit.operation(
+        'job.export', AuditResourceType.JOBS, '/jobs/returns/csv', category=AuditCategory.DATA_ACCESS, body=body
+    ) as event:
+        data = await job_return_service.get_data_list(
+            query=query,
+            sort=sort,
+        )
 
-    buffer = io.StringIO()
-    writer = csv.writer(buffer)
-    writer.writerow(data.columns)
-    for item in data.data:
-        writer.writerow([item.get(column_name) for column_name in data.columns])
+        buffer = io.StringIO()
+        writer = csv.writer(buffer)
+        writer.writerow(data.columns)
+        for item in data.data:
+            writer.writerow([item.get(column_name) for column_name in data.columns])
 
-    response = Response(
-        content=buffer.getvalue(),
-        media_type='text/csv; charset=utf-8',
-        headers={'Content-Disposition': 'attachment; filename="job_returns_data.csv"'},
-    )
-    await audit.publish_action(
-        'job.export',
-        AuditResourceType.JOBS,
-        '/jobs/returns/csv',
-        category=AuditCategory.DATA_ACCESS,
-        body=body,
-        row_count=len(data.data),
-        fun=data.fun,
-    )
+        response = Response(
+            content=buffer.getvalue(),
+            media_type='text/csv; charset=utf-8',
+            headers={'Content-Disposition': 'attachment; filename="job_returns_data.csv"'},
+        )
+        event.details.update(row_count=len(data.data), fun=data.fun)
     return response
 
 

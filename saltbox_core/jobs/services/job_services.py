@@ -30,6 +30,7 @@ from saltbox_core.jobs.services import job_audit
 from saltbox_core.jobs.services.job_return_service import JobReturnService, get_job_return_service
 from saltbox_core.masters.services.master_service import MasterService, get_master_service
 from saltbox_core.task_templates.services.template import TaskTemplateService, get_task_tpl_service
+from saltbox_core.utilities.audit import OperationResult
 from saltbox_core.utilities.context import replace_raised
 from saltbox_core.utilities.jid import JID
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
@@ -135,25 +136,27 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
 
         return resolved_ttl
 
-    async def __set_returns_ttl(self, job_id: PyObjectId, ttl: int | None, minions: list[str]) -> list[str]:
-        updated_ids = await self.job_return_service.bulk_update(
-            query={'job_id': job_id, 'minion_id': {'$in': minions}}, data={'ttl': ttl}
-        )
-        updated_returns = await self.job_return_service.get_list(
-            query={'_id': {'$in': updated_ids}}, projection_model=JobReturnTgtOnlySchema
-        )
-
-        return [job_return.minion_id for job_return in updated_returns]
-
-    async def set_ttl(self, job_id: PyObjectId, ttl: int | None, minions: list[str]) -> JobSetTtlResponse:
+    async def set_ttl(
+        self, job_id: PyObjectId, ttl: int | None, minions: list[str], *, audit_event: OperationResult | None = None
+    ) -> JobSetTtlResponse:
         job = await self.get(query=job_id, projection_model=JobForSetTtlSchema)
 
         if minions:
-            updated_minions = await self.__set_returns_ttl(job_id=job.id, ttl=ttl, minions=minions)
+            updated_ids = await self.job_return_service.bulk_update(
+                query={'job_id': job.id, 'minion_id': {'$in': minions}}, data={'ttl': ttl}
+            )
+            if audit_event is not None:
+                audit_event.complete(changed=bool(updated_ids))
+            updated_returns = await self.job_return_service.get_list(
+                query={'_id': {'$in': updated_ids}}, projection_model=JobReturnTgtOnlySchema
+            )
+            updated_minions = [job_return.minion_id for job_return in updated_returns]
             resolved_ttl = ttl if ttl is not None else job.ttl
         else:
             updated_minions = []
             resolved_ttl = await self.__set_job_ttl(job=job, ttl=ttl)
+            if audit_event is not None:
+                audit_event.complete()
 
         return JobSetTtlResponse(
             minions=updated_minions, waiting_expires_at_dt=job.created + timedelta(seconds=resolved_ttl)
@@ -235,19 +238,20 @@ class JobService(MongoBaseWithNotifyService[JobRepository, JobModel, JobCreateSc
         if isinstance(data, dict):
             data = JobCreateSchema.model_validate(data)
 
-        if check_master and not await self.master_service.exists(
-            query={'status': MasterStatus.ACCEPTED, 'master_id': data.salt_master}, session=session
-        ):
-            msg = 'Master not found'
-            raise JobCreateException(msg)
+        async with job_audit.creation(data) as event:
+            if check_master and not await self.master_service.exists(
+                query={'status': MasterStatus.ACCEPTED, 'master_id': data.salt_master}, session=session
+            ):
+                msg = 'Master not found'
+                raise JobCreateException(msg)
 
-        await self.__prepare_create_obj(data=data, validate_data=validate_data, session=session)
-        job_id = await super().create(data=data, session=session, notify=False)
+            await self.__prepare_create_obj(data=data, validate_data=validate_data, session=session)
+            job_id = await super().create(data=data, session=session, notify=False)
 
-        if data.status == JobStatus.starting:
-            await self.__send_job_to_master(data=data, extra_pillarenv=extra_pillarenv)
-            if data.source.type == 'rest':
-                await job_audit.publish_create(data, job_id)
+            if event is not None:
+                event.resource_id = job_id
+            if data.status == JobStatus.starting:
+                await self.__send_job_to_master(data=data, extra_pillarenv=extra_pillarenv)
 
         if isinstance(notify, bool) and notify:
             await self._notify(obj_id=job_id, action='create', session=session)

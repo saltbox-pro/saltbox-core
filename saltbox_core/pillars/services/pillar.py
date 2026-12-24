@@ -1,4 +1,5 @@
 import re
+from contextlib import nullcontext
 from typing import Annotated, Any
 
 from fastapi import Depends
@@ -21,12 +22,28 @@ from saltbox_core.pillars.schemas import (
     PillarModel,
     PillarTgtType,
     PillarUpdateSchema,
+    ReadOnlyFieldsMixin,
 )
 from saltbox_core.pillars.services.pillar_crypto import PillarCryptoService, get_pillar_crypto_service
+from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.db.schemas_base import UserShort
+from saltbox_sdk.event_bus.schemas import AuditResourceType
+from saltbox_sdk.fastapi_utils.middlewares import get_audit_ctx
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService
+
+
+def describe_pillar(event: audit.OperationResult, pillar: ReadOnlyFieldsMixin) -> None:
+    if pillar.tgt_type == PillarTgtType.TASK_TPL:
+        event.status = None
+        return
+    event.details.update(
+        name=pillar.name,
+        is_secret=pillar.is_secret,
+        tgt_type=pillar.tgt_type,
+        tgt_id=str(pillar.tgt_id) if pillar.tgt_id else None,
+    )
 
 
 class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreateSchema, PillarUpdateSchema]):
@@ -79,13 +96,22 @@ class PillarService(MongoBaseService[PillarRepository, PillarModel, PillarCreate
     ) -> PyObjectId:
         if isinstance(query, PyObjectId):
             query = {'_id': query}
-        pillar = await self.get(query=query, session=session)
-        if self._crypto_service.is_encrypted(pillar):
-            raise PillarUpdateSecretNotAllowedException()
-
-        return await super().update(
-            query=query, data=data, exclude_unset=exclude_unset, operator=operator, session=session
+        context = (
+            audit.operation('pillar.update', AuditResourceType.PILLARS, '/pillars', query.get('_id'))
+            if get_audit_ctx() is not None
+            else nullcontext()
         )
+        async with context as event:
+            pillar = await self.get(query=query, session=session)
+            if event is not None:
+                event.resource_id = pillar.id
+                describe_pillar(event, pillar)
+            if self._crypto_service.is_encrypted(pillar):
+                raise PillarUpdateSecretNotAllowedException()
+
+            return await super().update(
+                query=query, data=data, exclude_unset=exclude_unset, operator=operator, session=session
+            )
 
     async def _resolve_target(self, data: PillarCreateSchema) -> tuple[PyObjectId, str]:
         if not data.created_by:

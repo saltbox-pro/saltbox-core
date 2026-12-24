@@ -1,37 +1,23 @@
-from saltbox_core.config import logger
-from saltbox_core.minion_collections.schemas.collection import (
-    CollectionCreateSchema,
-    CollectionModel,
-    CollectionMoveRequestSchema,
-)
+from contextlib import AbstractAsyncContextManager
+
+from saltbox_core.minion_collections.schemas.collection import CollectionCreateSchema, CollectionMoveRequestSchema
 from saltbox_core.utilities import audit
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
-from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType, AuditStatus
-from saltbox_sdk.utilities.audit import build_audit_event
+from saltbox_sdk.event_bus.schemas import AuditResourceType
 
 
-async def publish(
+def operation(
     action: str,
-    collection_id: PyObjectId,
-    path: str | None,
-    body: CollectionModel | CollectionMoveRequestSchema | None = None,
-    *,
-    title: str | None = None,
-) -> None:
-    try:
-        fields = set(CollectionCreateSchema.model_fields) if isinstance(body, CollectionModel) else None
-        details = body.model_dump(mode='json', include=fields) if body is not None else {}
-        if title:
-            details['title'] = title
-        event = build_audit_event(
-            action=f'collection.{action}',
-            category=AuditCategory.LIFECYCLE,
-            status=AuditStatus.SUCCESS,
-            resource_path=f'/collections/{path}' if path else '/collections',
-            resource_id=str(collection_id),
-            resource_type=AuditResourceType.COLLECTIONS,
-            details=details,
-        )
-        await audit.publish(event)
-    except Exception as exc:
-        logger.warning('Could not publish collection.%s audit for %s (%s)', action, collection_id, type(exc).__name__)
+    slug: str | None = None,
+    collection_id: PyObjectId | None = None,
+    body: CollectionMoveRequestSchema | None = None,
+) -> AbstractAsyncContextManager[audit.OperationResult]:
+    return audit.operation(
+        f'collection.{action}',
+        AuditResourceType.COLLECTIONS,
+        '/collections',
+        collection_id,
+        body=body,
+        body_fields=set(CollectionCreateSchema.model_fields) if action in {'create', 'update'} else None,
+        resource_path=f'/collections/{slug}' if slug else '/collections',
+    )

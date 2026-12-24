@@ -187,13 +187,17 @@ async def collection_create(
     creation_data = collection.model_dump()
     parent_slug = creation_data.pop('parent_slug')
 
-    parent_collection = await collection_service.get_by_slug(parent_slug)
-    creation_data['parent_id'] = parent_collection.id
-    creation_data['owner_id'] = user.sub
+    async with collection_audit.operation('create', collection.slug) as event:
+        parent_collection = await collection_service.get_by_slug(parent_slug)
+        creation_data['parent_id'] = parent_collection.id
+        creation_data['owner_id'] = user.sub
 
-    collection_id = await collection_service.create(CollectionCreateSchema.model_validate(creation_data))
-    created = await collection_service.get(query=collection_id)
-    await collection_audit.publish('create', created.id, created.slug, created)
+        collection_id = await collection_service.create(CollectionCreateSchema.model_validate(creation_data))
+        event.resource_id = collection_id
+        event.complete()
+        created = await collection_service.get(query=collection_id)
+        event.resource_path = f'/collections/{created.slug}' if created.slug else '/collections'
+        event.body = created
     return created
 
 
@@ -211,7 +215,6 @@ async def collection_update(
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> CollectionDetailSchema:
     response = await collection_service.update_by_slug(slug, collection)
-    await collection_audit.publish('update', response.id, slug, response)
     # TODO (a.baikov): Add allowed actions to response
     return CollectionDetailSchema(**response.model_dump(exclude={'id'}), _id=response.id)
 
@@ -229,19 +232,22 @@ async def collection_move(
     collection_move_data: CollectionMoveRequestSchema,
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> list[CollectionTreeNodeSchema]:
-    await collection_service.move(
-        target_id=collection_move_data.target_id,
-        parent_id=collection_move_data.parent_id,
-        insert_before_id=collection_move_data.insert_before_id,
-    )
-    tree = await collection_service.get_tree(
-        query=opa_query,
-        projection_model=CollectionTreeNodeSchema,
-        sort=CollectionService.TREE_SORT,
-    )
     target_id = collection_move_data.target_id
-    title = next((node.title for node in iter_bfs(tree, lambda node: node.children) if node.id == target_id), None)
-    await collection_audit.publish('move', target_id, 'move', collection_move_data, title=title)
+    async with collection_audit.operation('move', 'move', target_id, collection_move_data) as event:
+        await collection_service.move(
+            target_id=collection_move_data.target_id,
+            parent_id=collection_move_data.parent_id,
+            insert_before_id=collection_move_data.insert_before_id,
+        )
+        event.complete()
+        tree = await collection_service.get_tree(
+            query=opa_query,
+            projection_model=CollectionTreeNodeSchema,
+            sort=CollectionService.TREE_SORT,
+        )
+        title = next((node.title for node in iter_bfs(tree, lambda node: node.children) if node.id == target_id), None)
+        if title:
+            event.details['title'] = title
     return tree
 
 
@@ -259,14 +265,18 @@ async def collection_delete(
     slug: str,
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> Response:
-    async with get_mongo_session_with_transaction() as session:
-        collection = await collection_service.get_by_slug(
-            slug, projection_model=CollectionFlatListItemSchema, session=session
-        )
-        deleted = await collection_service.delete_by_slug(slug, session=session)
+    async with collection_audit.operation('delete', slug) as event:
+        async with get_mongo_session_with_transaction() as session:
+            collection = await collection_service.get_by_slug(
+                slug, projection_model=CollectionFlatListItemSchema, session=session
+            )
+            event.resource_id = collection.id
+            deleted = await collection_service.delete_by_slug(slug, session=session)
 
-    if deleted:
-        await collection_audit.publish('delete', collection.id, slug, title=collection.title)
+        if not deleted:
+            event.status = None
+        elif collection.title:
+            event.details['title'] = collection.title
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

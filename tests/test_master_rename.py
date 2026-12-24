@@ -68,7 +68,7 @@ async def test_rename_updates_title_on_same_controller(client, master_service, m
     audit.publisher.publish.assert_awaited_once()
     event = audit.publisher.publish.await_args.args[0]
     assert event.action == 'master.rename'
-    assert event.resource_id == 'salt-paris'
+    assert event.resource_id == str(master_id)
     assert event.details == {'title': 'Парижский офис'}
 
 
@@ -95,7 +95,7 @@ async def test_controller_status_audit(client, master_service, master_id, transa
     assert event.action == f'master.{action}'
     assert event.subject_id == 'operator'
     assert event.resource_type == 'masters'
-    assert event.resource_id == 'salt-paris'
+    assert event.resource_id == str(master_id)
     assert event.resource_path == '/masters/salt-paris'
     assert event.details == {'title': 'salt-paris'}
 
@@ -138,3 +138,28 @@ async def test_bridge_update_preserves_title_changed_after_it_reads_master(
         assert result.status is MasterStatus.NEW
 
     assert (await original_get('salt-paris')).title == 'Paris office'
+
+
+def test_rename_failure_keeps_target_and_omits_title(client, master_service, mocker):
+    mid = '0123456789abcdef01234567'
+    mocker.patch.object(master_service, 'update', side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        client.post(f'/masters/{mid}/rename', json={'title': 'Office'})
+    audit.publisher.publish.assert_awaited_once()
+    event = audit.publisher.publish.await_args.args[0]
+    assert (event.action, event.resource_id, event.status) == ('master.rename', mid, 'failure')
+    assert event.details == {'error_type': 'TimeoutError'}
+
+
+@pytest.mark.asyncio
+async def test_accept_read_failure_keeps_saved_status(client, master_service, master_id, mocker):
+    await master_service.update(query=master_id, data={'status': MasterStatus.NEW})
+    error = TimeoutError('read failed')
+    mocker.patch.object(master_service, 'get', side_effect=error)
+    with pytest.raises(TimeoutError) as raised:
+        client.post(f'/masters/{master_id}/accept')
+    assert raised.value is error
+    assert (await master_service.get_by_master_id('salt-paris')).status == MasterStatus.ACCEPTED
+    audit.publisher.publish.assert_awaited_once()
+    event = audit.publisher.publish.await_args.args[0]
+    assert (event.action, event.resource_id, event.status) == ('master.accept', str(master_id), 'success')

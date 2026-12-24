@@ -42,6 +42,7 @@ from saltbox_core.monitoring.services.controllers import check_masters, check_on
 from saltbox_core.monitoring.services.presence import PresenceService, PresenceServiceDependency
 from saltbox_core.monitoring.utils.periods import utc
 from saltbox_core.monitoring.utils.timing import missed_at
+from saltbox_core.utilities.audit import OperationResult
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.repository_base import MongoUpdateOperator
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId
@@ -181,7 +182,7 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
             return
         changes = audit.differences(previous, snapshot, external=context is None)
         if changes:
-            await audit.publish(card.master_id, 'save' if context else 'external', changes, context or audit.actor())
+            await audit.publish(card, 'save' if context else 'external', changes, context or audit.actor())
 
     async def get_by_master_id(
         self,
@@ -257,9 +258,11 @@ class MasterService(MongoBaseService[MasterRepository, MasterModel, MasterCreate
         query: dict[str, Any] | PyObjectId,
         *,
         session: MongoAsyncClientSession | None = None,
+        audit_event: OperationResult | None = None,
     ) -> MasterModel:
         obj_id = await self.update(query=query, data={'status': MasterStatus.ACCEPTED}, session=session)
-
+        if audit_event is not None and session is None:
+            audit_event.complete()
         return await self.get(query=obj_id, session=session)
 
     async def reject(

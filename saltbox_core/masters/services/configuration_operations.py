@@ -245,7 +245,7 @@ class ConfigurationOperations:
                 view.result = 'unknown' if receipt.result in {'unknown', 'restarting', 'saved', 'applied'} else 'failed'
             log_receipt_result(name, body.operation_id, receipt, view)
         if body.action != 'save' and view.result != 'restarting':
-            await audit.publish(name, 'apply', [], context, result=view.result)
+            await audit.publish(card, 'apply', [], context, result=view.result)
         return view
 
     async def confirm(
@@ -271,7 +271,7 @@ class ConfigurationOperations:
                             break
         except Exception as exc:
             logger.warning('No confirmation of configuration on %s (%s)', card.master_id, type(exc).__name__)
-        await audit.publish(card.master_id, 'apply', [], context, result=result)
+        await audit.publish(card, 'apply', [], context, result=result)
 
 
 def get_configuration_operations(master_service: MasterServiceDependency) -> ConfigurationOperations:

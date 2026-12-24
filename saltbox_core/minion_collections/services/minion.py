@@ -30,6 +30,7 @@ from saltbox_core.minion_collections.utils.activity_filter import get_never_acti
 from saltbox_core.minion_collections.utils.unique_values import UniqueValueKind
 from saltbox_core.monitoring.schemas.periods import HistoryViewSchema, HistoryWindowSchema
 from saltbox_core.monitoring.services.presence import PresenceService, PresenceServiceDependency
+from saltbox_core.utilities.audit import OperationResult
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import EmptyModel, PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import MongoTransaction, get_managed_transaction, transact
@@ -103,11 +104,16 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
     async def delete_many(self, query: dict[str, Any], *, session: MongoAsyncClientSession | None = None) -> int:
         return await self._delete(query, session, single=False)
 
-    async def delete_by_ids(self, minion_ids: list[PyObjectId]) -> int:
-        return await self.delete_many({'_id': {'$in': minion_ids}})
+    async def delete_by_ids(self, minion_ids: list[PyObjectId], *, audit_event: OperationResult | None = None) -> int:
+        return await self._delete({'_id': {'$in': minion_ids}}, None, single=False, audit_event=audit_event)
 
     async def _delete(
-        self, query: dict[str, Any] | PyObjectId, session: MongoAsyncClientSession | None, *, single: bool
+        self,
+        query: dict[str, Any] | PyObjectId,
+        session: MongoAsyncClientSession | None,
+        *,
+        single: bool,
+        audit_event: OperationResult | None = None,
     ) -> int:
         from saltbox_core.salt.tiq_tasks import delete_minion_salt_keys_task
 
@@ -127,8 +133,18 @@ class MinionService(MongoBaseService[MinionRepository, MinionModel, MinionCreate
 
         if outer:
             outer.on_commit(delete_keys)
-        else:
+            return deleted_count
+
+        if audit_event is not None:
+            audit_event.complete(changed=bool(deleted_count))
+            if audit_event.resource_id is None:
+                audit_event.details.update(minions=[str(row.id) for row in minions], deleted_count=deleted_count)
+        try:
             await delete_keys()
+        except Exception as exc:
+            if audit_event is not None:
+                audit_event.details.update(salt_key_cleanup='enqueue_failed', error_type=type(exc).__name__)
+            raise
         return deleted_count
 
     async def update_never_active(

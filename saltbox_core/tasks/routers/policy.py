@@ -95,17 +95,20 @@ async def policy_create(
     user: Annotated[UserShort, Depends(get_current_user)],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyModel:
-    obj_id = await policy_service.create(
-        data=PolicyCreateInputSchema.model_validate(
-            {
-                'user': user.model_dump(),
-                'source': Source.model_validate({'type': 'rest', 'id': user.sub}),
-                **item.model_dump(by_alias=True),
-            }
+    async with task_audit.operation('policy', 'create') as event:
+        obj_id = await policy_service.create(
+            data=PolicyCreateInputSchema.model_validate(
+                {
+                    'user': user.model_dump(),
+                    'source': Source.model_validate({'type': 'rest', 'id': user.sub}),
+                    **item.model_dump(by_alias=True),
+                }
+            )
         )
-    )
-    policy = await policy_service.get(query=obj_id)
-    await task_audit.publish('policy', 'create', obj_id, policy)
+        event.resource_id = obj_id
+        event.complete()
+        policy = await policy_service.get(query=obj_id)
+        event.body = policy
     return policy
 
 
@@ -152,10 +155,11 @@ async def policy_update(
     item: PolicySafeUpdateSchema,
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyModel:
-    await policy_service.update(query=pid, data=item.model_dump(exclude_unset=True))
-    policy = await policy_service.get(query=pid)
-    if item.model_fields_set:
-        await task_audit.publish('policy', 'update', pid, item, name=policy.description or policy.fun)
+    async with task_audit.operation('policy', 'update', pid, item) as event:
+        await policy_service.update(query=pid, data=item.model_dump(exclude_unset=True))
+        event.complete(changed=bool(item.model_fields_set))
+        policy = await policy_service.get(query=pid)
+        event.details['name'] = policy.description or policy.fun
     return policy
 
 
@@ -225,13 +229,15 @@ async def policy_minions_export(
     body: Annotated[TaskMinionExportBody, Body()],
     policy_minion_service: Annotated[PolicyMinionService, Depends(get_policy_minion_service)],
 ) -> StreamingResponse:
-    query = {'$and': [{'obj_id': pid}, body.query]}
+    async with task_audit.operation('policy', 'export', pid, body) as event:
+        query = {'$and': [{'obj_id': pid}, body.query]}
 
-    columns = [(name, name) for name in PolicyMinionExportSchema.model_fields]
-    rows = policy_minion_service.iter_export_rows(query, sort=body.sort)
+        columns = [(name, name) for name in PolicyMinionExportSchema.model_fields]
+        rows = policy_minion_service.iter_export_rows(query, sort=body.sort)
 
-    response = csv_response(columns, rows, ['policy_results', str(pid)])
-    await task_audit.publish_export('policy', pid, body, policy_minion_service)
+        response = csv_response(columns, rows, ['policy_results', str(pid)])
+        name = await task_audit.export_name('policy', pid, policy_minion_service)
+        event.details.update(stage='requested', name=name)
     return response
 
 
@@ -293,10 +299,11 @@ async def policy_return_data(
 async def policy_run(
     pid: PyObjectId, policy_service: Annotated[PolicyService, Depends(get_policy_service)]
 ) -> PolicyModel:
-    changed = await policy_service.run(query=pid)
-    policy = await policy_service.get(query=pid)
-    if changed:
-        await task_audit.publish('policy', 'run', pid, name=policy.description or policy.fun)
+    async with task_audit.operation('policy', 'run', pid) as event:
+        changed = await policy_service.run(query=pid)
+        event.complete(changed=bool(changed))
+        policy = await policy_service.get(query=pid)
+        event.details['name'] = policy.description or policy.fun
     return policy
 
 
@@ -308,10 +315,11 @@ async def policy_run(
 async def policy_stop(
     pid: PyObjectId, policy_service: Annotated[PolicyService, Depends(get_policy_service)]
 ) -> PolicyModel:
-    changed = await policy_service.stop(query=pid)
-    policy = await policy_service.get(query=pid)
-    if changed:
-        await task_audit.publish('policy', 'stop', pid, name=policy.description or policy.fun)
+    async with task_audit.operation('policy', 'stop', pid) as event:
+        changed = await policy_service.stop(query=pid)
+        event.complete(changed=bool(changed))
+        policy = await policy_service.get(query=pid)
+        event.details['name'] = policy.description or policy.fun
     return policy
 
 
@@ -325,9 +333,12 @@ async def policies_bulk_stop(
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> list[PolicyBulkStopResult]:
     policy_ids = list(dict.fromkeys(body.policy_ids))
-    stopped = await policy_service.stop(query=policy_ids)
-    if stopped:
-        await task_audit.publish('policy', 'bulk_stop', policy_ids=[str(obj_id) for obj_id in stopped])
+    async with task_audit.operation('policy', 'bulk_stop') as event:
+        stopped = await policy_service.stop(query=policy_ids)
+        if stopped:
+            event.details['policy_ids'] = [str(obj_id) for obj_id in stopped]
+        else:
+            event.status = None
     statuses = await policy_service.get_task_statuses(policy_ids)
     return [
         PolicyBulkStopResult.model_validate({'policy_id': policy_id, 'status': statuses[policy_id]})
@@ -346,10 +357,10 @@ async def policy_restart_failed(
     body: Annotated[RestartFailedBody, Body()],
     policy_service: Annotated[PolicyService, Depends(get_policy_service)],
 ) -> PolicyModel:
-    restarted = await policy_service.restart_failed(pid, body)
-    policy = await policy_service.get(query=pid)
-    if restarted is not None:
-        await task_audit.publish(
-            'policy', 'restart_failed', pid, body, restarted_count=restarted, name=policy.description or policy.fun
-        )
+    async with task_audit.operation('policy', 'restart_failed', pid, body) as event:
+        restarted = await policy_service.restart_failed(pid, body)
+        event.complete(changed=restarted is not None)
+        policy = await policy_service.get(query=pid)
+        event.details['name'] = policy.description or policy.fun
+        event.details['restarted_count'] = restarted
     return policy

@@ -93,8 +93,10 @@ async def master_accept(
     mid: PyObjectId,
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
-    master: MasterModel = await master_service.accept(mid)
-    await master_audit.publish(MastersActions.ACCEPT, master.master_id, master.title)
+    async with master_audit.operation(MastersActions.ACCEPT, mid) as event:
+        master: MasterModel = await master_service.accept(mid, audit_event=event)
+        event.resource_path = f'/masters/{master.master_id}'
+        event.details['title'] = master.title
 
     await notify_master_on_repos_update(master)
     return await master_service.get(query=master.id, projection_model=MasterViewSchema)
@@ -112,8 +114,10 @@ async def master_reject(
     mid: PyObjectId,
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
-    master: MasterModel = await master_service.reject(mid)
-    await master_audit.publish(MastersActions.REJECT, master.master_id, master.title)
+    async with master_audit.operation(MastersActions.REJECT, mid) as event:
+        master: MasterModel = await master_service.reject(mid)
+        event.resource_path = f'/masters/{master.master_id}'
+        event.details['title'] = master.title
     return await master_service.get(query=master.id, projection_model=MasterViewSchema)
 
 
@@ -130,7 +134,10 @@ async def master_rename(
     body: Annotated[MasterRenameSchema, Body()],
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MasterViewSchema:
-    master_obj_id = await master_service.update(query=mid, data={'title': body.title})
-    master = await master_service.get(query=master_obj_id, projection_model=MasterViewSchema)
-    await master_audit.publish(MastersActions.RENAME, master.master_id, body.title)
+    async with master_audit.operation(MastersActions.RENAME, mid) as event:
+        master_obj_id = await master_service.update(query=mid, data={'title': body.title})
+        event.complete()
+        master = await master_service.get(query=master_obj_id, projection_model=MasterViewSchema)
+        event.resource_path = f'/masters/{master.master_id}'
+        event.details['title'] = master.title
     return master

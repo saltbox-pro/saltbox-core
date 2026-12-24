@@ -2,6 +2,7 @@ from typing import Any
 
 from saltbox_bridge_messages import ControllerConfiguration
 from saltbox_core.config import logger
+from saltbox_core.masters.schemas.configuration import MasterConfigurationProjectionSchema
 from saltbox_core.utilities import audit
 from saltbox_core.utilities.audit import actor as actor
 from saltbox_sdk.event_bus.schemas import AuditCategory, AuditResourceType, AuditStatus
@@ -38,19 +39,24 @@ def differences(
 
 
 async def publish(
-    name: str, action: str, changes: list[dict[str, Any]], context: AuditRequestContext, *, result: str = 'success'
+    card: MasterConfigurationProjectionSchema,
+    action: str,
+    changes: list[dict[str, Any]],
+    context: AuditRequestContext,
+    *,
+    result: str = 'success',
 ) -> None:
     try:
         event = build_audit_event(
             action=f'master.configuration.{action}',
             category=AuditCategory.CONFIG,
             status=AuditStatus.SUCCESS if result in {'success', 'applied'} else AuditStatus.FAILURE,
-            resource_path=f'/masters/{name}/configuration',
-            resource_id=name,
+            resource_path=f'/masters/{card.master_id}/configuration',
+            resource_id=str(card.id),
             resource_type=AuditResourceType.MASTERS,
             details={'changes': changes, 'result': result},
             audit_ctx=context,
         )
         await audit.publish(event)
     except Exception as exc:
-        logger.warning('Could not publish configuration audit for %s (%s)', name, type(exc).__name__)
+        logger.warning('Could not publish configuration audit for %s (%s)', card.master_id, type(exc).__name__)

@@ -252,6 +252,8 @@ async def test_card_and_external_change(controller, locks, mocked_db):
     audit.publisher.publish.assert_awaited_once()
     event = audit.publisher.publish.await_args.args[0]
     assert event.subject_type == 'system' and event.subject_id is None
+    assert event.resource_id == str(master.id)
+    assert event.resource_path == f'/masters/{name}/configuration'
     assert event.details['changes'] == [{'section': 'salt', 'name': 'loop_interval', 'before': 60, 'after': 120}]
 
 
@@ -387,6 +389,7 @@ async def test_save_and_apply_with_separate_actors(controller, locks, mocker):
         ('master.configuration.save', 'first'),
         ('master.configuration.apply', 'second'),
     ]
+    assert all(event.resource_id == str(master.id) for event in events)
     assert events[-1].details['result'] == 'applied'
 
 

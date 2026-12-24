@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from typing import Annotated, Any, ClassVar, TypeVar, overload
 from uuid import uuid4
 
@@ -20,11 +21,13 @@ from saltbox_core.minion_collections.schemas.collection import (
     CollectionTreeNodeSchema,
     CollectionUpdateSchema,
 )
+from saltbox_core.minion_collections.services import collection_audit
 from saltbox_core.utilities.redis_cache import CustomRedisCache
 from saltbox_sdk.db.mongo.config import get_mongo_session_with_transaction
 from saltbox_sdk.db.mongo.schemas_base import IDMixin, PyObjectId, SortOrder
 from saltbox_sdk.db.mongo.transaction import get_managed_transaction
 from saltbox_sdk.db.redis.config import get_redis
+from saltbox_sdk.fastapi_utils.middlewares import get_audit_ctx
 from saltbox_sdk.serivces.mongo_base_service import MongoBaseService
 from saltbox_sdk.utilities.tree import iter_bfs
 
@@ -102,9 +105,12 @@ class CollectionService(
         *,
         session: MongoAsyncClientSession | None = None,
     ) -> CollectionModel:
-        async with get_mongo_session_with_transaction(session) as s:
+        context = collection_audit.operation('update', slug) if get_audit_ctx() is not None else nullcontext()
+        async with context as event, get_mongo_session_with_transaction(session) as s:
             self._invalidate_order_on_commit(s)
             collection = await self.get_by_slug(slug=slug, session=s)
+            if event is not None:
+                event.resource_id = collection.id
             descendants_ids = await self.repo.get_descendants_ids(target=collection.id, include_self=False, session=s)
             descendants_collections = await self.get_list(
                 query={'_id': {'$in': descendants_ids}}, session=s, projection_model=CollectionModel
@@ -136,7 +142,10 @@ class CollectionService(
                 session=s,
             )
 
-            return await self.get(query=obj_id, session=s)
+            updated = await self.get(query=obj_id, session=s)
+            if event is not None:
+                event.body = updated
+            return updated
 
     async def delete_by_slug(
         self,

@@ -88,11 +88,15 @@ async def test_audit_includes_pillarenv_sent_to_redis(service):
     assert event.details['kwarg'] == queued['kwarg'] == {'pillarenv': 'base,office'}
 
 
-async def test_no_audit_before_queue_accepts_the_job(service):
+async def test_queue_error_records_failed_manual_job(service):
     service.rdb.rpush.side_effect = OSError
     with pytest.raises(OSError):
         await service.create(manual_job(fun='test.ping'))
-    audit.publisher.publish.assert_not_awaited()
+    audit.publisher.publish.assert_awaited_once()
+    event = audit.publisher.publish.await_args.args[0]
+    assert (event.action, event.status, event.subject_id) == ('job.create', 'failure', 'user')
+    assert event.details == {'error_type': 'OSError'}
+    service.rdb.rpush.assert_awaited_once()
 
 
 async def test_audit_failure_does_not_retry_job_or_mask_result(service):
@@ -110,4 +114,20 @@ async def test_automatic_and_already_running_jobs_are_excluded(service):
     await service.create(task_job)
     await service.create(manual_job(fun='test.ping', status=JobStatus.running))
     audit.broker.connect.assert_not_awaited()
+    audit.publisher.publish.assert_not_awaited()
+
+
+async def test_audit_context_error_does_not_prevent_sending(service, mocker):
+    mocker.patch.object(audit, 'actor', side_effect=ValueError)
+    assert await service.create(manual_job(fun='test.ping'))
+    service.rdb.rpush.assert_awaited_once()
+    audit.publisher.publish.assert_not_awaited()
+
+
+async def test_automatic_job_failure_is_not_a_manual_event(service):
+    task_job = manual_job(fun='test.ping')
+    task_job.source = Source(type='task', id='parent')
+    service.rdb.rpush.side_effect = OSError
+    with pytest.raises(OSError):
+        await service.create(task_job)
     audit.publisher.publish.assert_not_awaited()

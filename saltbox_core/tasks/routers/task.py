@@ -95,19 +95,21 @@ async def task_create(
     user: Annotated[UserShort, Depends(get_current_user)],
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
-    obj_id = await task_service.create(
-        data=TaskCreateInputSchema.model_validate(
-            {
-                'user': user.model_dump(),
-                'source': Source.model_validate({'type': 'rest', 'id': user.sub}),
-                **item.model_dump(by_alias=True),
-            }
+    async with task_audit.operation('task', 'create') as event:
+        obj_id = await task_service.create(
+            data=TaskCreateInputSchema.model_validate(
+                {
+                    'user': user.model_dump(),
+                    'source': Source.model_validate({'type': 'rest', 'id': user.sub}),
+                    **item.model_dump(by_alias=True),
+                }
+            )
         )
-    )
-    task = await task_service.get(query=obj_id)
-    await task_audit.publish(
-        'task', 'create', obj_id, task, minions=[minion.model_dump() for minion in item.targeting.minions]
-    )
+        event.resource_id = obj_id
+        event.complete()
+        task = await task_service.get(query=obj_id)
+        event.body = task
+        event.details['minions'] = [minion.model_dump() for minion in item.targeting.minions]
     return task
 
 
@@ -154,10 +156,11 @@ async def task_update(
     item: TaskSafeUpdateSchema,
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
-    await task_service.update(query=tid, data=item.model_dump(exclude_unset=True))
-    task = await task_service.get(query=tid)
-    if item.model_fields_set:
-        await task_audit.publish('task', 'update', tid, item, name=task.description or task.fun)
+    async with task_audit.operation('task', 'update', tid, item) as event:
+        await task_service.update(query=tid, data=item.model_dump(exclude_unset=True))
+        event.complete(changed=bool(item.model_fields_set))
+        task = await task_service.get(query=tid)
+        event.details['name'] = task.description or task.fun
     return task
 
 
@@ -227,13 +230,15 @@ async def task_minions_export(
     body: Annotated[TaskMinionExportBody, Body()],
     task_minion_service: Annotated[TaskMinionService, Depends(get_task_minion_service)],
 ) -> StreamingResponse:
-    query = {'$and': [{'obj_id': tid}, body.query]}
+    async with task_audit.operation('task', 'export', tid, body) as event:
+        query = {'$and': [{'obj_id': tid}, body.query]}
 
-    columns = [(name, name) for name in TaskMinionExportSchema.model_fields]
-    rows = task_minion_service.iter_export_rows(query, sort=body.sort)
+        columns = [(name, name) for name in TaskMinionExportSchema.model_fields]
+        rows = task_minion_service.iter_export_rows(query, sort=body.sort)
 
-    response = csv_response(columns, rows, ['task_results', str(tid)])
-    await task_audit.publish_export('task', tid, body, task_minion_service)
+        response = csv_response(columns, rows, ['task_results', str(tid)])
+        name = await task_audit.export_name('task', tid, task_minion_service)
+        event.details.update(stage='requested', name=name)
     return response
 
 
@@ -303,10 +308,11 @@ async def task_return_data(
     openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def task_run(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
-    changed = await task_service.run(query=tid)
-    task = await task_service.get(query=tid)
-    if changed:
-        await task_audit.publish('task', 'run', tid, name=task.description or task.fun)
+    async with task_audit.operation('task', 'run', tid) as event:
+        changed = await task_service.run(query=tid)
+        event.complete(changed=bool(changed))
+        task = await task_service.get(query=tid)
+        event.details['name'] = task.description or task.fun
     return task
 
 
@@ -316,10 +322,11 @@ async def task_run(tid: PyObjectId, task_service: Annotated[TaskService, Depends
     openapi_extra=GatewayEndpointConfig(policy='core.tasks.run', action=TasksActions.RUN).model_dump(by_alias=True),
 )
 async def task_stop(tid: PyObjectId, task_service: Annotated[TaskService, Depends(get_task_service)]) -> TaskModel:
-    changed = await task_service.stop(query=tid)
-    task = await task_service.get(query=tid)
-    if changed:
-        await task_audit.publish('task', 'stop', tid, name=task.description or task.fun)
+    async with task_audit.operation('task', 'stop', tid) as event:
+        changed = await task_service.stop(query=tid)
+        event.complete(changed=bool(changed))
+        task = await task_service.get(query=tid)
+        event.details['name'] = task.description or task.fun
     return task
 
 
@@ -333,9 +340,12 @@ async def tasks_bulk_stop(
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> list[TaskBulkStopResult]:
     task_ids = list(dict.fromkeys(body.task_ids))
-    stopped = await task_service.stop(query=task_ids)
-    if stopped:
-        await task_audit.publish('task', 'bulk_stop', task_ids=[str(obj_id) for obj_id in stopped])
+    async with task_audit.operation('task', 'bulk_stop') as event:
+        stopped = await task_service.stop(query=task_ids)
+        if stopped:
+            event.details['task_ids'] = [str(obj_id) for obj_id in stopped]
+        else:
+            event.status = None
     statuses = await task_service.get_task_statuses(task_ids)
     return [
         TaskBulkStopResult.model_validate({'task_id': task_id, 'status': statuses[task_id]})
@@ -354,10 +364,10 @@ async def restart_failed(
     body: Annotated[RestartFailedBody, Body()],
     task_service: Annotated[TaskService, Depends(get_task_service)],
 ) -> TaskModel:
-    restarted = await task_service.restart_failed(tid, body)
-    task = await task_service.get(query=tid)
-    if restarted is not None:
-        await task_audit.publish(
-            'task', 'restart_failed', tid, body, restarted_count=restarted, name=task.description or task.fun
-        )
+    async with task_audit.operation('task', 'restart_failed', tid, body) as event:
+        restarted = await task_service.restart_failed(tid, body)
+        event.complete(changed=restarted is not None)
+        task = await task_service.get(query=tid)
+        event.details['name'] = task.description or task.fun
+        event.details['restarted_count'] = restarted
     return task

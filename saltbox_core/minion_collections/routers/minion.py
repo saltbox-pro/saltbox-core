@@ -83,13 +83,14 @@ async def minion_create(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     master_service: Annotated[MasterService, Depends(get_master_service)],
 ) -> MinionDetailSchema:
-    master = await master_service.get_by_master_id(body.master)
+    async with audit.operation('minion.create', AuditResourceType.MINION, '/minions', body=body) as event:
+        master = await master_service.get_by_master_id(body.master)
 
-    minion_id = await minion_service.create(
-        MinionCreateSchema(minion_id=body.minion_id, master=master.master_id, grains=GrainsSchema())
-    )
+        minion_id = await minion_service.create(
+            MinionCreateSchema(minion_id=body.minion_id, master=master.master_id, grains=GrainsSchema())
+        )
+        event.resource_id = minion_id
     minion = await minion_service.get(query=minion_id)
-    await audit.publish_action('minion.create', AuditResourceType.MINION, '/minions', minion_id, body=body)
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -108,25 +109,25 @@ async def minions_export(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> StreamingResponse:
-    collection = await collection_service.get_by_slug(body.collection_slug)
-
-    if collection.full_query and body.query:
-        query = {'$and': [collection.full_query, body.query]}
-    else:
-        query = collection.full_query if collection.full_query else body.query
-
-    columns = [(name, name) for name in await minion_service.get_export_columns(query)]
-    rows = minion_service.iter_export_rows(query, skip=body.skip, limit=body.limit, sort=body.sort)
-
-    response = csv_response(columns, rows, ['minions', collection.slug or ''])
-    await audit.publish_action(
+    async with audit.operation(
         'minion.export',
         AuditResourceType.MINION,
         '/minions/export',
         category=AuditCategory.DATA_ACCESS,
         body=body,
         stage='requested',
-    )
+    ):
+        collection = await collection_service.get_by_slug(body.collection_slug)
+
+        if collection.full_query and body.query:
+            query = {'$and': [collection.full_query, body.query]}
+        else:
+            query = collection.full_query if collection.full_query else body.query
+
+        columns = [(name, name) for name in await minion_service.get_export_columns(query)]
+        rows = minion_service.iter_export_rows(query, skip=body.skip, limit=body.limit, sort=body.sort)
+
+        response = csv_response(columns, rows, ['minions', collection.slug or ''])
     return response
 
 
@@ -256,19 +257,20 @@ async def minion_update(
     master_service: Annotated[MasterService, Depends(get_master_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> MinionDetailSchema:
-    collection = await collection_service.get_by_slug(collection_slug)
-    data = body.model_dump(exclude_none=True)
+    async with audit.operation(
+        'minion.update', AuditResourceType.MINION, '/minions', mid, collection_slug=collection_slug
+    ) as event:
+        collection = await collection_service.get_by_slug(collection_slug)
+        data = body.model_dump(exclude_none=True)
 
-    if body.master:
-        await master_service.get_by_master_id(body.master)
+        if body.master:
+            await master_service.get_by_master_id(body.master)
 
-    await minion_service.update_never_active(mid, collection, data.copy())
-    minion = await minion_service.get(query=mid)
-    if data:
-        data.setdefault('minion_id', minion.minion_id)
-        await audit.publish_action(
-            'minion.update', AuditResourceType.MINION, '/minions', mid, collection_slug=collection_slug, **data
-        )
+        await minion_service.update_never_active(mid, collection, data.copy())
+        event.complete(changed=bool(data))
+        event.details.update(data)
+        minion = await minion_service.get(query=mid)
+        event.details.setdefault('minion_id', minion.minion_id)
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -286,22 +288,24 @@ async def minion_merge(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> MinionDetailSchema:
-    collection = await collection_service.get_by_slug(body.collection_slug)
+    async with audit.operation(
+        'minion.merge', AuditResourceType.MINION, '/minions', body.target_id, body=body
+    ) as event:
+        collection = await collection_service.get_by_slug(body.collection_slug)
 
-    async with get_mongo_session_with_transaction() as session:
-        await minion_service.merge(
-            body.source_id,
-            body.target_id,
-            collection,
-            extra_data_strategy=body.extra_data_strategy,
-            conflict_strategy=body.conflict_strategy,
-            session=session,
-        )
+        async with get_mongo_session_with_transaction() as session:
+            await minion_service.merge(
+                body.source_id,
+                body.target_id,
+                collection,
+                extra_data_strategy=body.extra_data_strategy,
+                conflict_strategy=body.conflict_strategy,
+                session=session,
+            )
 
-    minion = await minion_service.get(query=body.target_id)
-    await audit.publish_action(
-        'minion.merge', AuditResourceType.MINION, '/minions', body.target_id, body=body, minion_id=minion.minion_id
-    )
+        event.complete()
+        minion = await minion_service.get(query=body.target_id)
+        event.details['minion_id'] = minion.minion_id
 
     return MinionDetailSchema(**minion.model_dump(exclude={'id'}, by_alias=True), _id=minion.id)
 
@@ -321,23 +325,19 @@ async def minion_delete(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> Response:
-    collection = await collection_service.get_by_slug(collection_slug)
+    async with audit.operation(
+        'minion.delete', AuditResourceType.MINION, '/minions', mid, collection_slug=collection_slug
+    ) as event:
+        collection = await collection_service.get_by_slug(collection_slug)
 
-    try:
-        minion = await minion_service.get_in_collection(mid, collection, projection_model=MinionTgtOnlySchema)
-    except ObjectNotFoundException:
-        raise HTTPException(status_code=404, detail='Minion not found') from None
+        try:
+            minion = await minion_service.get_in_collection(mid, collection, projection_model=MinionTgtOnlySchema)
+        except ObjectNotFoundException:
+            raise HTTPException(status_code=404, detail='Minion not found') from None
 
-    if await minion_service.delete_by_ids([mid]):
-        await audit.publish_action(
-            'minion.delete',
-            AuditResourceType.MINION,
-            '/minions',
-            mid,
-            collection_slug=collection_slug,
-            minion_id=minion.minion_id,
-            master=minion.master,
-        )
+        event.details.update(minion_id=minion.minion_id, master=minion.master)
+        if not await minion_service.delete_by_ids([mid], audit_event=event):
+            event.status = None
 
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -357,26 +357,22 @@ async def minion_bulk_delete(
     minion_service: Annotated[MinionService, Depends(get_minion_service)],
     collection_service: Annotated[CollectionService, Depends(get_collection_service)],
 ) -> Response:
-    minion_ids: list[PyObjectId] = []
-    collection = await collection_service.get_by_slug(body.collection_slug)
+    async with audit.operation(
+        'minion.bulk_delete', AuditResourceType.MINION, '/minions', collection_slug=body.collection_slug
+    ) as event:
+        minion_ids: list[PyObjectId] = []
+        collection = await collection_service.get_by_slug(body.collection_slug)
 
-    query: dict[str, Any] = {'_id': {'$in': body.minions}}
-    if collection.full_query:
-        query = {'$and': [query, collection.full_query]}
+        query: dict[str, Any] = {'_id': {'$in': body.minions}}
+        if collection.full_query:
+            query = {'$and': [query, collection.full_query]}
 
-    for minion in await minion_service.get_list(query, projection_model=EmptyModel):
-        minion_ids.append(minion.id)
+        for minion in await minion_service.get_list(query, projection_model=EmptyModel):
+            minion_ids.append(minion.id)
 
-    deleted_count = await minion_service.delete_by_ids(minion_ids)
-    if deleted_count:
-        await audit.publish_action(
-            'minion.bulk_delete',
-            AuditResourceType.MINION,
-            '/minions',
-            collection_slug=body.collection_slug,
-            minions=[str(mid) for mid in minion_ids],
-            deleted_count=deleted_count,
-        )
+        deleted_count = await minion_service.delete_by_ids(minion_ids, audit_event=event)
+        if not deleted_count:
+            event.status = None
 
     logger.debug(
         f'Deleted {deleted_count} minions from "{body.collection_slug}" collection '

@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import nullcontext
 from typing import Annotated, Any, ClassVar, Literal, overload
 
 from fastapi import Depends
@@ -103,58 +104,67 @@ class SaltKeysService:
     async def _action_on_salt_key(
         self, action: SaltKeyActionEnum, minions: list[SaltKeyMinion] | None = None, masters: list[str] | None = None
     ) -> SaltKeyUpdateResultSchema | None:
-        messages_to_masters: list[SaltKeysRequest | CoreMessageBase] = []
-
-        if minions is not None and masters is not None:
-            msg = 'Cannot specify both minions and masters'
-            raise ValueError(msg)
-        elif minions is not None:
-            message_tag = self.ACTIONS_TO_PARTIAL_MESSAGE_TAGS_MAP[action]
-            minions_by_masters: dict[str, list[str]] = {}
-
-            for minion in minions:
-                minions_by_masters.setdefault(minion.salt_master, []).append(minion.minion_id)
-
-            for salt_master, minions_on_master in minions_by_masters.items():
-                messages_to_masters.append(SaltKeysRequest(master=salt_master, minions=minions_on_master))
-        else:
-            message_tag = self.ACTIONS_TO_ALL_MESSAGE_TAGS_MAP[action]
-            masters_query: dict[str, Any] = {'status': 'accepted'}
-
-            if masters is not None:
-                masters_query['master_id'] = {'$in': masters}
-
-            logger.warning(masters_query)
-            logger.warning(masters)
-
-            masters_objs = await self.master_service.get_list(
-                query=masters_query, skip=0, limit=0, projection_model=MasterMasterIdOnlySchema
-            )
-
-            logger.warning(masters_objs)
-
-            for salt_master_obj in masters_objs:
-                messages_to_masters.append(CoreMessageBase(master=salt_master_obj.master_id))
-
-        replies = await asyncio.gather(
-            *(self._send_action_on_salt_key_to_master(message, message_tag) for message in messages_to_masters)
+        action_name = f'salt_key.{action}' if minions is not None else f'salt_key.{action}_all'
+        key = minions[0] if minions and len(minions) == 1 else None
+        resource_id = f'{key.salt_master}/{key.minion_id}' if key is not None else None
+        context = (
+            audit.operation(action_name, AuditResourceType.SALT, '/salt/keys', resource_id, resource_path='/salt/keys')
+            if get_audit_ctx() is not None
+            else nullcontext()
         )
-        result = await self._parse_action_result(replies, action)
-        if messages_to_masters and get_audit_ctx() is not None:
-            timed_out = [
-                message.master for message, reply in zip(messages_to_masters, replies, strict=True) if reply is None
-            ]
-            await audit.publish_action(
-                f'salt_key.{action}' if minions is not None else f'salt_key.{action}_all',
-                AuditResourceType.SALT,
-                '/salt/keys',
-                body=SaltKeySetStatusRequestBody(minions=minions)
-                if minions is not None
-                else SaltKeySetStatusToAllRequestBody(masters=masters or []),
-                status=AuditStatus.FAILURE if len(timed_out) == len(replies) else AuditStatus.SUCCESS,
-                stage='requested',
-                timed_out_masters=timed_out,
+        async with context as event:
+            messages_to_masters: list[SaltKeysRequest | CoreMessageBase] = []
+
+            if minions is not None and masters is not None:
+                msg = 'Cannot specify both minions and masters'
+                raise ValueError(msg)
+            elif minions is not None:
+                message_tag = self.ACTIONS_TO_PARTIAL_MESSAGE_TAGS_MAP[action]
+                minions_by_masters: dict[str, list[str]] = {}
+
+                for minion in minions:
+                    minions_by_masters.setdefault(minion.salt_master, []).append(minion.minion_id)
+
+                for salt_master, minions_on_master in minions_by_masters.items():
+                    messages_to_masters.append(SaltKeysRequest(master=salt_master, minions=minions_on_master))
+            else:
+                message_tag = self.ACTIONS_TO_ALL_MESSAGE_TAGS_MAP[action]
+                masters_query: dict[str, Any] = {'status': 'accepted'}
+
+                if masters is not None:
+                    masters_query['master_id'] = {'$in': masters}
+
+                logger.warning(masters_query)
+                logger.warning(masters)
+
+                masters_objs = await self.master_service.get_list(
+                    query=masters_query, skip=0, limit=0, projection_model=MasterMasterIdOnlySchema
+                )
+
+                logger.warning(masters_objs)
+
+                for salt_master_obj in masters_objs:
+                    messages_to_masters.append(CoreMessageBase(master=salt_master_obj.master_id))
+
+            replies = await asyncio.gather(
+                *(self._send_action_on_salt_key_to_master(message, message_tag) for message in messages_to_masters)
             )
+            result = await self._parse_action_result(replies, action)
+            if event is not None:
+                if not messages_to_masters:
+                    event.status = None
+                    return result
+                timed_out = [
+                    message.master for message, reply in zip(messages_to_masters, replies, strict=True) if reply is None
+                ]
+                event.body = (
+                    SaltKeySetStatusRequestBody(minions=minions)
+                    if minions is not None
+                    else SaltKeySetStatusToAllRequestBody(masters=masters or [])
+                )
+                if len(timed_out) == len(replies):
+                    event.status = AuditStatus.FAILURE
+                event.details.update(stage='requested', timed_out_masters=timed_out)
         return result
 
     async def accept_keys(self, minions: list[SaltKeyMinion]) -> SaltKeyUpdateResultSchema:

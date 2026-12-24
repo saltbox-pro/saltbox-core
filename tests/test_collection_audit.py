@@ -3,7 +3,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from saltbox_core.minion_collections.exceptions import ReferencedCollectionDeleteException
+from saltbox_core.minion_collections.exceptions import (
+    InvalidParentCollectionException,
+    ReferencedCollectionDeleteException,
+)
 from saltbox_core.minion_collections.repositories.collection import CollectionRepository
 from saltbox_core.minion_collections.routers.collections import router
 from saltbox_core.minion_collections.schemas.collection import CollectionCreateSchema
@@ -70,6 +73,17 @@ def test_collection_audit_uses_saved_fields_and_stable_id(api):
     assert publish.await_args.args[0].resource_id == recreated['id'] != collection_id
 
 
+def test_failed_update_keeps_collection_id(api):
+    client, publish, parent_id = api
+    with pytest.raises(InvalidParentCollectionException):
+        client.put('/collections/parent', json={'title': 'Parent', 'parent_slug': 'parent'})
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert (event.action, event.status, event.resource_id) == ('collection.update', 'failure', parent_id)
+    assert event.resource_path == '/collections/parent'
+    assert event.details['error_type'] == 'InvalidParentCollectionException'
+
+
 def test_failed_delete_does_not_publish_success(api):
     client, publish, _ = api
     body = {'title': 'Office', 'parent_slug': 'root', 'query': {'collection': {'$in': ['parent']}}}
@@ -77,7 +91,10 @@ def test_failed_delete_does_not_publish_success(api):
     publish.reset_mock()
     with pytest.raises(ReferencedCollectionDeleteException):
         client.delete('/collections/parent')
-    publish.assert_not_awaited()
+    publish.assert_awaited_once()
+    event = publish.await_args.args[0]
+    assert (event.action, event.status, event.resource_path) == ('collection.delete', 'failure', '/collections/parent')
+    assert event.details == {'error_type': 'ReferencedCollectionDeleteException', 'status_code': 409}
 
 
 def test_audit_failure_does_not_repeat_collection_create(api):

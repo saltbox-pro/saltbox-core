@@ -1,6 +1,7 @@
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Any
 
 from pydantic import BaseModel
@@ -69,29 +70,75 @@ async def publish(event: AuditEventSchema) -> None:
         await publisher.publish(event)
 
 
-async def publish_action(
+@dataclass
+class OperationResult:
+    resource_id: PyObjectId | str | None
+    details: dict[str, Any]
+    body: BaseModel | None = None
+    resource_path: str | None = None
+    status: AuditStatus | None = AuditStatus.SUCCESS
+    completed: bool = False
+
+    def complete(self, *, changed: bool = True) -> None:
+        """Keep the mutation outcome if reading back the updated object fails."""
+        self.completed = True
+        if not changed:
+            self.status = None
+
+
+@asynccontextmanager
+async def operation(
     action: str,
     resource_type: AuditResourceType,
     path: str,
     resource_id: PyObjectId | str | None = None,
     *,
     body: BaseModel | None = None,
+    body_fields: set[str] | None = None,
     category: AuditCategory = AuditCategory.LIFECYCLE,
-    status: AuditStatus = AuditStatus.SUCCESS,
+    context_factory: Callable[[], AuditRequestContext] | None = None,
+    resource_path: str | None = None,
     **details: Any,
-) -> None:
+) -> AsyncIterator[OperationResult]:
+    """Audit the operation once. Set status to None when no change took place."""
+    result = OperationResult(resource_id, details, body, resource_path)
+
+    async def record(error: Exception | None = None) -> None:
+        if result.status is None:
+            return
+        try:
+            status = result.status
+            event_details = result.details
+            if error is not None and not result.completed:
+                code = getattr(error, 'status_code', None)
+                status = AuditStatus.DENIED if code in (401, 403) else AuditStatus.FAILURE
+                event_details = {'error_type': type(error).__name__}
+                if isinstance(code, int) and 400 <= code <= 599:
+                    event_details['status_code'] = code
+            elif result.body is not None:
+                event_details.update(
+                    result.body.model_dump(mode='json', include=body_fields, exclude_unset=body_fields is None)
+                )
+
+            obj_id = str(result.resource_id) if result.resource_id is not None else None
+            event = build_audit_event(
+                action=action,
+                category=category,
+                status=status,
+                resource_path=result.resource_path or (f'{path}/{obj_id}' if obj_id is not None else path),
+                resource_id=obj_id,
+                resource_type=resource_type,
+                details=event_details,
+                audit_ctx=context_factory() if context_factory else None,
+            )
+            await publish(event)
+        except Exception as exc:
+            logger.warning('Could not publish %s audit for %s (%s)', action, result.resource_id, type(exc).__name__)
+
     try:
-        if body is not None:
-            details.update(body.model_dump(mode='json', exclude_unset=True))
-        event = build_audit_event(
-            action=action,
-            category=category,
-            status=status,
-            resource_path=f'{path}/{resource_id}' if resource_id is not None else path,
-            resource_id=str(resource_id) if resource_id is not None else None,
-            resource_type=resource_type,
-            details=details,
-        )
-        await publish(event)
+        yield result
     except Exception as exc:
-        logger.warning('Could not publish %s audit for %s (%s)', action, resource_id, type(exc).__name__)
+        await record(exc)
+        raise
+    else:
+        await record()
