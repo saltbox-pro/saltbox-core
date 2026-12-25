@@ -115,7 +115,7 @@ class WorkingCopyService:
             content = (await self.store.read(sls.content_id, sls.size, path=sls.path)).decode()
         return TemplateDetailSchema(
             version=source.version,
-            name=files.path.name,
+            _id=description.id,
             path=description.path,
             meta=description.meta,
             sls_content=content,
@@ -137,7 +137,7 @@ class WorkingCopyService:
         )
         files = await self._store_template(path, content, data.sls_raw)
         template_id = await self._save_changes(source, lambda tx: self.files.add_template(source, files, meta, tx))
-        return TemplateResultSchema(template_id=template_id, version=source.version + 1)
+        return TemplateResultSchema(_id=template_id, version=source.version + 1)
 
     async def update_template(
         self, source_id: PyObjectId, template_id: PyObjectId, version: int, data: TemplateUpdateRequestSchema
@@ -150,7 +150,7 @@ class WorkingCopyService:
         )
         new = await self._store_template(current.path, content, data.sls_raw)
         await self._save_changes(source, lambda tx: self.files.replace_template(current, new, meta, tx))
-        return TemplateResultSchema(template_id=current.description.id, version=source.version + 1)
+        return TemplateResultSchema(_id=current.description.id, version=source.version + 1)
 
     async def delete_template(
         self, source_id: PyObjectId, template_id: PyObjectId, version: int

@@ -50,7 +50,7 @@ async def test_longest_template_path_fits_bson_reserve(working_copy, file_repo):
     request = TemplateCreateRequestSchema.model_validate({'file_name': name, 'meta': PLAIN})
     created = await service.create_template(source.id, 0, request)
 
-    document = await file_repo.collection.find_one({'_id': created.template_id})
+    document = await file_repo.collection.find_one({'_id': created.id})
     assert document['path'] == name + DESCRIPTION_SUFFIX
     overhead = len(BSON.encode(document)) - len(BSON.encode({'meta': document['meta']}))
     assert overhead <= FILE_DOCUMENT_RESERVE
@@ -124,14 +124,14 @@ async def test_protected_files_are_rejected_before_upload(working_copy, source_r
 async def test_edit_keeps_id_and_removes_only_owned_sls(working_copy, file_repo, mocker):
     service, source = working_copy
     created = await service.create_template(source.id, 0, create_request())
-    item = created.template_id
+    item = created.id
     for name in ('manifest.yaml', 'manifest.yml', 'sub/demo.box.json', 'sub/demo.sls'):
         with pytest.raises(ConfigurationBoxValidationException):
             await service.delete_attachment(source.id, 1, name)
 
     change = TemplateUpdateRequestSchema.model_validate({'meta': PLAIN, 'sls_raw': ''})
     updated = await service.update_template(source.id, item, 1, change)
-    assert updated.template_id == item
+    assert updated.id == item
     assert (await file_repo.get_template(source, item, None)).path == 'sub/demo.box.json'
     assert await file_repo.find_by_path(source, 'sub/demo.sls', None) is None
 
@@ -163,7 +163,7 @@ async def test_template_retry_reuses_both_stored_objects(working_copy, source_re
 
     result = await service.create_template(source.id, 0, create_request())
 
-    assert result.template_id == template_id
+    assert result.id == template_id
     assert write.await_count == 2
     first, retry = [call.args[1] for call in advance.await_args_list]
     assert first is not retry
@@ -177,7 +177,7 @@ async def test_template_retry_reuses_both_stored_objects(working_copy, source_re
 async def test_failure_writing_pair_does_not_publish_description(working_copy, source_repo, file_repo, monkeypatch):
     service, source = working_copy
     created = await service.create_template(source.id, 0, create_request())
-    item = created.template_id
+    item = created.id
     previous = await file_repo.get_template(source, item, None)
     sls = await file_repo.find_by_path(source, 'sub/demo.sls', None)
     create = service.store._create

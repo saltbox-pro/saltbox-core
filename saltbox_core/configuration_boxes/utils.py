@@ -10,6 +10,7 @@ from ruamel.yaml.reader import ReaderError
 from saltbox_core.configuration_boxes.exceptions import (
     ConfigurationBoxStorageException,
     ConfigurationBoxValidationException,
+    StateNameConflictException,
 )
 from saltbox_core.configuration_boxes.schemas.file import (
     DESCRIPTION_SUFFIX,
@@ -53,12 +54,20 @@ class TemplatePath:
         return self._stem.rsplit('/', 1)[-1]
 
     @property
+    def state_name(self) -> str:
+        return self._stem.removesuffix('/init').replace('/', '.')
+
+    @property
     def description(self) -> str:
         return self._stem + DESCRIPTION_SUFFIX
 
     @property
     def sls(self) -> str:
         return self._stem + SLS_SUFFIX
+
+    def check_state_conflict(self, other: Self) -> None:
+        if self != other and self.state_name == other.state_name:
+            raise StateNameConflictException(self.state_name, self.sls, other.sls)
 
 
 def needs_sls(meta: dict[str, Any] | None) -> bool:

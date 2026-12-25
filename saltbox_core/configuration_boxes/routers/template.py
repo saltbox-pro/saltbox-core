@@ -21,6 +21,7 @@ router = APIRouter(prefix='/configuration-boxes/sources/{source_id}/templates', 
 @router.post(
     '/list',
     operation_id='configuration_template_list',
+    response_model_exclude_unset=True,
     openapi_extra=GatewayEndpointConfig(
         action=SourceAction.LIST,
         policy='public',

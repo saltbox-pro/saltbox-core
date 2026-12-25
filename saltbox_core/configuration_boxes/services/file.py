@@ -81,13 +81,21 @@ class FileService(MongoBaseService[FileRepository, FileModel, FileCreateSchema, 
         self.repo.validate_template_meta(meta)
         return meta, content
 
+    async def _ensure_path_available(self, source: SourceModel, path: str, tx: MongoTransaction) -> None:
+        await self.repo.ensure_path_available(source, path, tx.session)
+        if path.endswith(SLS_SUFFIX):
+            new = TemplatePath.from_sls(path)
+            candidates = await self.repo.find_state_candidates(source, new.state_name, tx.session)
+            for candidate in candidates:
+                new.check_state_conflict(TemplatePath.from_sls(candidate.path))
+
     async def check_template_paths(
         self, source: SourceModel, data: TemplateCreateRequestSchema, tx: MongoTransaction
     ) -> TemplatePath:
         path = TemplatePath.from_name(data.file_name, data.directory)
-        await self.repo.ensure_path_available(source, path.description, tx.session)
+        await self._ensure_path_available(source, path.description, tx)
         if data.sls_raw:
-            await self.repo.ensure_path_available(source, path.sls, tx.session)
+            await self._ensure_path_available(source, path.sls, tx)
         return path
 
     async def get_template_files(
@@ -105,7 +113,7 @@ class FileService(MongoBaseService[FileRepository, FileModel, FileCreateSchema, 
     ) -> TemplateFiles[FileModel]:
         files = await self.get_template_files(source, template_id, tx)
         if files.sls is None and data.sls_raw:
-            await self.repo.ensure_path_available(source, files.path.sls, tx.session)
+            await self._ensure_path_available(source, files.path.sls, tx)
         return files
 
     async def add_template(
@@ -169,7 +177,7 @@ class FileService(MongoBaseService[FileRepository, FileModel, FileCreateSchema, 
         await self._check_sls_owner(source, path, tx)
         existing = await self.repo.find_by_path(source, path, tx.session)
         if existing is None:
-            await self.repo.ensure_path_available(source, path, tx.session)
+            await self._ensure_path_available(source, path, tx)
         return existing
 
     async def get_attachment_for_delete(self, source: SourceModel, path: str, tx: MongoTransaction) -> FileModel:
