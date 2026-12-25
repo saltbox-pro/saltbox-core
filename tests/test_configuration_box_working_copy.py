@@ -12,7 +12,7 @@ from saltbox_core.configuration_boxes.exceptions import (
 )
 from saltbox_core.configuration_boxes.repositories.file import FILE_DOCUMENT_RESERVE, FileRepository
 from saltbox_core.configuration_boxes.repositories.source import SourceRepository
-from saltbox_core.configuration_boxes.schemas.file import DESCRIPTION_SUFFIX, MAX_PATH_LENGTH
+from saltbox_core.configuration_boxes.schemas.file import DESCRIPTION_SUFFIX, MAX_PATH_LENGTH, FileSet
 from saltbox_core.configuration_boxes.schemas.source import SourceCreateRequestSchema
 from saltbox_core.configuration_boxes.schemas.template import TemplateCreateRequestSchema, TemplateUpdateRequestSchema
 from saltbox_core.configuration_boxes.services.file import FileService
@@ -20,6 +20,7 @@ from saltbox_core.configuration_boxes.services.source import SourceService
 from saltbox_core.configuration_boxes.services.storage import ObjectStore
 from saltbox_core.configuration_boxes.services.working_copy import WorkingCopyService
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
+from saltbox_sdk.db.mongo.transaction import transact
 
 STATE = {'fun': 'state.apply', 'json_schema': {}}
 PLAIN = {'fun': 'test.ping', 'json_schema': {}}
@@ -95,7 +96,7 @@ async def test_concurrent_delete_during_upload_is_a_version_mismatch(working_cop
 
     with pytest.raises(SourceVersionMismatchException):
         await service.write_attachment(source.id, 1, 'attachment', interrupted())
-    assert await file_repo.find_by_path(source, 'attachment', None) is None
+    assert await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'attachment', None) is None
     assert (await source_repo.get_by_id(source.id, None)).version == 2
 
 
@@ -132,8 +133,10 @@ async def test_edit_keeps_id_and_removes_only_owned_sls(working_copy, file_repo,
     change = TemplateUpdateRequestSchema.model_validate({'meta': PLAIN, 'sls_raw': ''})
     updated = await service.update_template(source.id, item, 1, change)
     assert updated.id == item
-    assert (await file_repo.get_template(source, item, None)).path == 'sub/demo.box.json'
-    assert await file_repo.find_by_path(source, 'sub/demo.sls', None) is None
+    assert (
+        await file_repo.get_template(FileSet(source.id, source.file_set_id), item, None)
+    ).path == 'sub/demo.box.json'
+    assert await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'sub/demo.sls', None) is None
 
     async def content():
         yield b'auxiliary'
@@ -147,7 +150,7 @@ async def test_edit_keeps_id_and_removes_only_owned_sls(working_copy, file_repo,
     snapshot, _, session = read.await_args.args
     check.assert_awaited_once_with(snapshot, 'sub/demo.sls', session)
     await service.delete_template(source.id, item, 3)
-    auxiliary = await file_repo.find_by_path(source, 'sub/demo.sls', None)
+    auxiliary = await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'sub/demo.sls', None)
     assert await service.store.read(auxiliary.content_id, auxiliary.size, path=auxiliary.path) == b'auxiliary'
 
 
@@ -178,8 +181,8 @@ async def test_failure_writing_pair_does_not_publish_description(working_copy, s
     service, source = working_copy
     created = await service.create_template(source.id, 0, create_request())
     item = created.id
-    previous = await file_repo.get_template(source, item, None)
-    sls = await file_repo.find_by_path(source, 'sub/demo.sls', None)
+    previous = await file_repo.get_template(FileSet(source.id, source.file_set_id), item, None)
+    sls = await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'sub/demo.sls', None)
     create = service.store._create
     calls = 0
 
@@ -194,8 +197,8 @@ async def test_failure_writing_pair_does_not_publish_description(working_copy, s
     change = TemplateUpdateRequestSchema.model_validate({'meta': {**STATE, 'title': 'Updated'}, 'sls_raw': 'new'})
     with pytest.raises(ConfigurationBoxStorageException, match=r'sub/demo\.sls'):
         await service.update_template(source.id, item, 1, change)
-    assert await file_repo.get_template(source, item, None) == previous
-    assert await file_repo.find_by_path(source, 'sub/demo.sls', None) == sls
+    assert await file_repo.get_template(FileSet(source.id, source.file_set_id), item, None) == previous
+    assert await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'sub/demo.sls', None) == sls
     assert (await source_repo.get_by_id(source.id, None)).version == 1
 
 
@@ -224,7 +227,7 @@ async def test_template_and_unrelated_upload_compete_for_one_source_version(work
 
     with pytest.raises(SourceVersionMismatchException):
         await service.write_attachment(source.id, 0, 'unrelated', content())
-    assert await file_repo.find_by_path(source, 'unrelated', None) is None
+    assert await file_repo.find_by_path(FileSet(source.id, source.file_set_id), 'unrelated', None) is None
     assert (await source_repo.get_by_id(source.id, None)).version == 1
 
     async def stale():
@@ -239,3 +242,31 @@ async def test_template_and_unrelated_upload_compete_for_one_source_version(work
 
     await service.write_attachment(source.id, 1, 'unrelated', retry())
     assert (await source_repo.get_by_id(source.id, None)).version == 2
+
+
+@pytest.mark.asyncio
+async def test_shared_paths_are_isolated_by_file_set(working_copy, file_repo):
+    service, source = working_copy
+    request = TemplateCreateRequestSchema(file_name='demo', meta=STATE, sls_raw='original')
+    created = await service.create_template(source.id, 0, request)
+    other = FileSet(source.id, PyObjectId())
+    for path in ('demo.box.json', 'demo.sls'):
+        doc = await file_repo.collection.find_one({'path': path})
+        doc.update(_id=PyObjectId(), file_set_id=other.file_set_id)
+        await file_repo.collection.insert_one(doc)
+    await service.update_template(source.id, created.id, 1, TemplateUpdateRequestSchema(meta=STATE, sls_raw='changed'))
+
+    async def read(tx):
+        page = await service.files.list_templates(other, tx, query={}, sort=None, skip=0, limit=1)
+        assert page.total == len(page.data) == 1
+        assert page.data[0].id != created.id
+        empty = await service.files.list_templates(
+            other, tx, query={'file_set_id': source.file_set_id}, sort=None, skip=0, limit=1
+        )
+        assert empty.total == 0 and not empty.data
+        return await service.files.get_template_files(other, page.data[0].id, tx)
+
+    pair = await transact(read)
+    assert pair.description.file_set_id == pair.sls.file_set_id == other.file_set_id
+    assert await service.store.read(pair.sls.content_id, pair.sls.size, path=pair.sls.path) == b'original'
+    assert (await service.get_template(source.id, created.id)).sls_content == 'changed'

@@ -12,6 +12,11 @@ class SourceNotFoundException(ConfigurationBoxException):
     detail = 'source_id: source not found'
 
 
+class RevisionNotFoundException(ConfigurationBoxException):
+    status_code = status.HTTP_404_NOT_FOUND
+    detail = 'revision_id: revision not found'
+
+
 class FileNotFoundException(ConfigurationBoxException):
     status_code = status.HTTP_404_NOT_FOUND
     detail = 'File not found'
@@ -54,3 +59,8 @@ class ConfigurationBoxValidationException(ConfigurationBoxException):
 class ConfigurationBoxStorageException(ConfigurationBoxException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     detail = 'Storage unavailable'
+
+
+class RevisionDispatchException(ConfigurationBoxException):
+    status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+    detail = 'Could not confirm revision task submission'

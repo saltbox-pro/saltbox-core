@@ -34,7 +34,9 @@ async def list_templates(
     working_copy_service: WorkingCopyServiceDependency,
     response: Response,
 ) -> PaginatedResponse[TemplateViewSchema]:
-    version, page = await working_copy_service.list_templates(source_id, params)
+    version, page = await working_copy_service.list_templates(
+        source_id, query=params.query, sort=params.sort, skip=params.skip, limit=params.limit
+    )
     response.headers.update(build_read_headers(version))
     return page
 

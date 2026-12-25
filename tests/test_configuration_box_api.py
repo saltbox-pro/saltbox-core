@@ -1,4 +1,5 @@
 from dataclasses import asdict
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 
 import pytest
@@ -6,14 +7,21 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from pymongo.errors import DuplicateKeyError, OperationFailure
 from ruamel.yaml import YAML
+from taskiq.exceptions import SendTaskError
 
 from saltbox_core.configuration_boxes.repositories.file import FileRepository
+from saltbox_core.configuration_boxes.repositories.revision import RevisionRepository
 from saltbox_core.configuration_boxes.repositories.source import SourceRepository
 from saltbox_core.configuration_boxes.routers.file import router as file_router
+from saltbox_core.configuration_boxes.routers.revision import router as revision_router
 from saltbox_core.configuration_boxes.routers.source import router as source_router
 from saltbox_core.configuration_boxes.routers.template import router as template_router
+from saltbox_core.configuration_boxes.services.file import FileService
+from saltbox_core.configuration_boxes.services.revision import RevisionService
+from saltbox_core.configuration_boxes.services.source import SourceService
 from saltbox_core.configuration_boxes.services.storage import CHUNK_SIZE, ObjectStore, get_object_store
 from saltbox_core.configuration_boxes.services.working_copy import get_working_copy_service
+from saltbox_core.configuration_boxes.tiq_tasks import create_revision
 from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 from saltbox_sdk.exceptions import SaltBoxBaseException, SaltBoxValidationException
@@ -25,6 +33,7 @@ PREFIX = '/configuration-boxes/sources'
 @pytest.fixture
 def app():
     app = FastAPI()
+    app.include_router(revision_router)
     app.include_router(source_router)
     app.include_router(file_router)
     app.include_router(template_router)
@@ -38,7 +47,7 @@ def test_discovery_contract():
     spec = app.openapi()
     paths = {path: methods for path, methods in spec['paths'].items() if path.startswith('/configuration-boxes/')}
     operations = [operation for path in paths.values() for operation in path.values()]
-    assert len({op['operationId'] for op in operations}) == len(operations) == 13
+    assert len({op['operationId'] for op in operations}) == len(operations) == 20
     assert all(op['x-cache-ttl'] == 0 and op['x-opa-policy'] == 'public' for op in operations)
 
     files = paths[PREFIX + '/{source_id}/files']
@@ -54,7 +63,15 @@ def test_discovery_contract():
     for op in operations:
         assert '401' not in op['responses']
         headers = {p['name'].lower() for p in op.get('parameters', []) if p['in'] == 'header' and p['required']}
-        if op['operationId'].endswith(('_update', '_delete', '_put', 'template_create')):
+        if op['operationId'] in {
+            'configuration_source_update',
+            'configuration_file_put',
+            'configuration_file_delete',
+            'configuration_template_create',
+            'configuration_template_update',
+            'configuration_template_delete',
+            'configuration_revision_create',
+        }:
             assert headers == {'if-match'}
         else:
             assert not headers
@@ -70,6 +87,23 @@ def test_discovery_contract():
     assert set(schemas['TemplateDetailSchema']['properties']) == detail_fields
     assert set(schemas['TemplateDetailSchema']['required']) == detail_fields
     assert PREFIX + '/{source_id}/templates/{template_id}' in paths
+    revisions = PREFIX + '/{source_id}/revisions'
+    responses = paths[revisions]['post']['responses']
+    assert '200' not in responses and '201' not in responses
+    assert (
+        responses['202']['content']['application/json']['schema']['$ref'] == '#/components/schemas/TaskiqTaskIdResponse'
+    )
+    assert set(schemas['RevisionTemplateDetailSchema']['properties']) == detail_fields - {'version'}
+    assert set(schemas['RevisionViewSchema']['properties']) == {
+        'id',
+        'description',
+        'created',
+        'source_version',
+        'checksum',
+        'published',
+    }
+    download = paths[revisions + '/{revision_id}/files']['get']
+    assert download['responses']['200']['content']['application/octet-stream']['schema'] == binary_schema
 
 
 def test_tree_orders_files_and_implicit_directories_by_path(client, mocked_db, mocker):
@@ -618,7 +652,9 @@ def test_template_lifecycle_keeps_id_and_versions_the_pair_once(client):
     ],
     ids=['translations', 'explicit-empty'],
 )
-def test_template_list_preserves_display_fields_and_keeps_full_metadata_in_detail(client, display_fields):
+def test_template_list_preserves_display_fields_and_keeps_full_metadata_in_detail(
+    client, display_fields, execute_revision
+):
     source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
     templates = f'{PREFIX}/{source_id}/templates'
     summary = {'fun': 'state.apply', **display_fields}
@@ -631,6 +667,17 @@ def test_template_list_preserves_display_fields_and_keeps_full_metadata_in_detai
     assert page.json() == {'data': [{**identity, **summary}], 'total': 1}
     detail = client.get(f'{templates}/{created["id"]}')
     assert detail.json() == {**identity, 'meta': meta, 'sls_content': 'message', 'version': 1}
+
+    revision = execute_revision(source_id, 1, None)['revision']
+    frozen = f'{PREFIX}/{source_id}/revisions/{revision["id"]}/templates'
+    listing = client.post(f'{frozen}/list', json={})
+    new_id = listing.json()['data'][0]['id']
+    assert new_id != created['id']
+    assert listing.json() == {'data': [{**identity, **summary, 'id': new_id}], 'total': 1}
+    card = client.get(f'{frozen}/{new_id}')
+    assert card.json() == {**identity, 'id': new_id, 'meta': meta, 'sls_content': 'message'}
+    for response in (listing, card):
+        assert response.headers['Cache-Control'] == 'no-store' and 'ETag' not in response.headers
 
 
 def test_template_update_keeps_files_detail_and_list_in_sync(client):
@@ -841,3 +888,110 @@ def test_list_filters_use_mongo_id(client):
     page = client.post(f'{templates}/list', json={'sort': {'_id': -1}, 'skip': 1, 'limit': 1}).json()
     assert page['total'] == 2
     assert [item['id'] for item in page['data']] == [template_id]
+
+
+@pytest.fixture
+def execute_revision(client, transactional_db, tmp_path):
+    service = RevisionService(
+        RevisionRepository(transactional_db),
+        SourceService(SourceRepository(transactional_db)),
+        FileService(FileRepository(transactional_db)),
+        ObjectStore(tmp_path),
+    )
+
+    def execute(source_id, version, description):
+        return client.portal.call(create_revision, source_id, version, description, service)
+
+    return execute
+
+
+def test_revision_submission_and_execution_are_separate(client, execute_revision, mocker):
+    send = mocker.patch.object(create_revision, 'kiq', return_value=mocker.Mock(task_id='ticket'))
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    source = f'{PREFIX}/{source_id}'
+    url = f'{source}/revisions'
+    headers = {'If-Match': '"0"'}
+    assert client.post(url).status_code == 422
+    assert client.post(url, headers={'If-Match': '*'}).status_code == 422
+    for invalid in ({'published': False}, {'description': 42}, {'source_version': 0}):
+        assert client.post(url, headers=headers, json=invalid).status_code == 422
+    send.assert_not_awaited()
+
+    response = client.post(url, headers=headers, json={'description': 'first'})
+    assert response.status_code == 202 and response.json() == {'task_id': 'ticket'}
+    send.assert_awaited_once_with(source_id, 0, 'first')
+    assert client.put(f'{source}/files?path=a', headers=headers, content=b'x').status_code == 200
+    assert execute_revision(*send.await_args.args)['status_code'] == 412
+    assert client.post(f'{url}/list', json={}).json() == {'data': [], 'total': 0}
+
+    send.side_effect = SendTaskError()
+    failed = client.post(url, headers=headers)
+    send.assert_awaited_with(source_id, 0, None)
+    assert failed.status_code == 503 and 'broker details' not in failed.text and 'task_id' not in failed.json()
+
+
+def test_revision_patch_list_and_binary_read(client, execute_revision, mocker):
+    source_id = client.post(PREFIX, json={'title': 'Example'}).json()['id']
+    source = f'{PREFIX}/{source_id}'
+    url = f'{source}/revisions'
+    binary = b'\xff\x00' * CHUNK_SIZE
+
+    def save(version, content):
+        response = client.put(f'{source}/files?path=a', headers={'If-Match': str(version)}, content=content)
+        assert response.status_code == 200
+        return execute_revision(source_id, version + 1, 'draft')['revision']
+
+    def listing(**params):
+        response = client.post(f'{url}/list', json=params)
+        assert response.status_code == 200
+        assert response.headers['Cache-Control'] == 'no-store' and 'ETag' not in response.headers
+        return response.json()
+
+    clock = mocker.patch('saltbox_sdk.db.mongo.repository_base.utc_now')
+    clock.return_value = datetime(2026, 12, 24, tzinfo=UTC)
+    first = save(0, binary)
+    clock.return_value = datetime(2026, 12, 25, tzinfo=UTC)
+    second = save(1, b'')
+    assert listing() == {'data': [second, first], 'total': 2}
+    assert listing(sort={'created': 1}, limit=1) == {'data': [first], 'total': 2}
+    assert listing(skip=2) == {'data': [], 'total': 2}
+    assert listing(query={'source_id': str(PyObjectId())}) == {'data': [], 'total': 0}
+    assert listing(query={'published': True}) == {'data': [], 'total': 0}
+    item = f'{url}/{first["id"]}'
+
+    def patch(**changes):
+        response = client.patch(item, json=changes)
+        assert response.status_code == 200
+        first.update(changes)
+        assert response.json() == first
+
+    patch(description='')
+    patch(published=True)
+    assert listing(query={'published': True}) == {'data': [first], 'total': 1}
+    update = mocker.patch.object(RevisionRepository, 'patch')
+    patch(published=True)
+    update.assert_not_awaited()
+    mocker.stop(update)
+    patch(description=None, published=False)
+    for invalid in (
+        {},
+        {'published': None},
+        {'published': 1},
+        {'description': None, 'checksum': 'a' * 64},
+        {'description': 123, 'published': True},
+        {'published': True, 'source_id': source_id},
+    ):
+        assert client.patch(item, json=invalid).status_code == 422
+        assert listing()['data'] == [second, first]
+    patch(published=True)
+    assert save(2, binary) == first
+    assert client.get(source).json()['version'] == 3
+    assert client.get(f'{item}/files?path=manifest.yaml').status_code == 404
+    tree = client.post(f'{item}/tree')
+    assert [entry['path'] for entry in tree.json()] == ['a']
+    raw = client.get(f'{item}/files?path=a')
+    assert raw.content == binary and int(raw.headers['Content-Length']) == len(binary)
+    assert raw.headers['Content-Type'] == 'application/octet-stream'
+    assert client.get(f'{url}/{second["id"]}/files?path=a').content == b''
+    for response in (tree, raw):
+        assert response.headers['Cache-Control'] == 'no-store' and 'ETag' not in response.headers

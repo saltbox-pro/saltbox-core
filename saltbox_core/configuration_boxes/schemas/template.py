@@ -104,3 +104,14 @@ class TemplateDetailSchema(IDMixin):
     @property
     def name(self) -> str:
         return TemplatePath.from_description(self.path).name
+
+
+class RevisionTemplateDetailSchema(IDMixin):
+    path: str
+    meta: dict[str, Any]
+    sls_content: str | None
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def name(self) -> str:
+        return TemplatePath.from_description(self.path).name

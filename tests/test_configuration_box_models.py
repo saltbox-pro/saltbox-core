@@ -7,6 +7,7 @@ from bson import BSON, ObjectId
 from pydantic import ValidationError
 
 from saltbox_core.configuration_boxes.schemas.file import FileModel
+from saltbox_core.configuration_boxes.schemas.revision import RevisionModel, RevisionViewSchema
 from saltbox_core.configuration_boxes.schemas.source import SourceModel
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
 
@@ -114,3 +115,33 @@ def test_invalid_file_fields(file, field, value):
 def test_only_template_descriptions_have_metadata(file, path, meta):
     with pytest.raises(ValidationError, match='Template metadata'):
         FileModel.model_validate({**file, 'path': path, 'meta': meta})
+
+
+def test_revision_document_and_public_projection(source):
+    raw = {
+        '_id': ObjectId(),
+        'source_id': source['_id'],
+        'file_set_id': ObjectId(),
+        'source_version': 0,
+        'created': NOW,
+        'modified': NOW,
+        'checksum': 'c' * 64,
+        'description': None,
+        'published': False,
+    }
+    assert RevisionModel.model_validate(raw).model_dump() == {
+        **{k: v for k, v in raw.items() if k != '_id'},
+        'id': raw['_id'],
+    }
+    view = RevisionViewSchema.model_validate(raw).model_dump(mode='json', by_alias=True)
+    assert view == {
+        'id': str(raw['_id']),
+        'description': None,
+        'created': '2026-12-18T12:30:00.000000Z',
+        'source_version': 0,
+        'checksum': 'c' * 64,
+        'published': False,
+    }
+    for invalid in ({'source_version': -1}, {'checksum': 'A' * 64}, {'published': None}):
+        with pytest.raises(ValidationError):
+            RevisionModel.model_validate({**raw, **invalid})

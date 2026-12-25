@@ -16,14 +16,14 @@ from saltbox_core.configuration_boxes.exceptions import (
     FilePathConflictException,
     TemplateNotFoundException,
 )
-from saltbox_core.configuration_boxes.repositories.working_copy import WorkingCopyRepository
+from saltbox_core.configuration_boxes.repositories.base import ConfigurationBoxRepository
 from saltbox_core.configuration_boxes.schemas.file import (
     FileCreateSchema,
     FileModel,
+    FileSet,
     FileUpdateSchema,
     PathProjectionSchema,
 )
-from saltbox_core.configuration_boxes.schemas.source import SourceModel
 from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.repository_base import BaseMongoRepository
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
@@ -34,8 +34,8 @@ FILE_PATH_FIELDS = ('source_id', 'file_set_id', 'path')
 FILE_DOCUMENT_RESERVE = 8 * 1024  # Bytes for the UTF-8 path and other fields outside meta.
 
 
-class FileRepository(WorkingCopyRepository[FileModel, FileCreateSchema]):
-    class Meta(WorkingCopyRepository.Meta):
+class FileRepository(ConfigurationBoxRepository[FileModel, FileCreateSchema]):
+    class Meta(ConfigurationBoxRepository.Meta):
         collection_name = 'configuration_box_files'
         collection_index_to_keys: ClassVar[dict[str, _IndexKeyHint]] = {
             'source_set_path': [(field, 1) for field in FILE_PATH_FIELDS]
@@ -48,12 +48,12 @@ class FileRepository(WorkingCopyRepository[FileModel, FileCreateSchema]):
         for clause in (prepared, *prepared.get('$and', [])):
             if isinstance(clause.get('source_id'), PyObjectId) and isinstance(clause.get('file_set_id'), PyObjectId):
                 return prepared
-        msg = 'File queries require a source and its active file set'
+        msg = 'File queries require a source and its file set'
         raise TypeError(msg)
 
     @staticmethod
-    def build_file_set_filter(source: SourceModel) -> dict[str, PyObjectId]:
-        return {'source_id': source.id, 'file_set_id': source.file_set_id}
+    def build_file_set_filter(file_set: FileSet) -> dict[str, PyObjectId]:
+        return {'source_id': file_set.source_id, 'file_set_id': file_set.file_set_id}
 
     @staticmethod
     def build_file_filter(file: FileModel) -> dict[str, PyObjectId]:
@@ -83,41 +83,39 @@ class FileRepository(WorkingCopyRepository[FileModel, FileCreateSchema]):
             return Regex(rf'^{re.escape(path)}(?![\s\S])')
         return path
 
-    async def find_by_path(self, source: SourceModel, path: str, session: AsyncClientSession) -> FileModel | None:
-        query = {**self.build_file_set_filter(source), 'path': {'$in': [self._exact_path(path)]}}
+    async def find_by_path(self, file_set: FileSet, path: str, session: AsyncClientSession) -> FileModel | None:
+        query = {**self.build_file_set_filter(file_set), 'path': {'$in': [self._exact_path(path)]}}
         return await self.get_or_none(query, session=session)
 
-    async def get_by_path(self, source: SourceModel, path: str, session: AsyncClientSession) -> FileModel:
-        file = await self.find_by_path(source, path, session)
+    async def get_by_path(self, file_set: FileSet, path: str, session: AsyncClientSession) -> FileModel:
+        file = await self.find_by_path(file_set, path, session)
         if file is None:
             raise FileNotFoundException(path)
         return file
 
-    async def get_template(
-        self, source: SourceModel, template_id: PyObjectId, session: AsyncClientSession
-    ) -> FileModel:
-        query = {'$and': [self.build_file_set_filter(source), {'_id': template_id, 'meta': {'$ne': None}}]}
+    async def get_template(self, file_set: FileSet, template_id: PyObjectId, session: AsyncClientSession) -> FileModel:
+        query = {'$and': [self.build_file_set_filter(file_set), {'_id': template_id, 'meta': {'$ne': None}}]}
         template = await self.get_or_none(query, session=session)
         if template is None:
             raise TemplateNotFoundException()
         return template
 
-    async def ensure_path_available(self, source: SourceModel, path: str, session: AsyncClientSession) -> None:
+    async def ensure_path_available(self, file_set: FileSet, path: str, session: AsyncClientSession) -> None:
         ancestors = [self._exact_path(path[:i]) for i, char in enumerate(path) if char == '/']
         descendants = Regex(f'^{re.escape(path)}/')
         query = {
-            **self.build_file_set_filter(source),
+            **self.build_file_set_filter(file_set),
             'path': {'$in': [*ancestors, self._exact_path(path), descendants]},
         }
         if await self.exists(query, session=session):
             raise FilePathConflictException(path)
 
     async def find_state_candidates(
-        self, source: SourceModel, state_name: str, session: AsyncClientSession
+        self, file_set: FileSet, state_name: str, session: AsyncClientSession
     ) -> list[PathProjectionSchema]:
         # A dot in a state name may come from a directory separator or a literal dot.
         stem = '[./]'.join(re.escape(part) for part in state_name.split('.'))
-        query = {**self.build_file_set_filter(source), 'path': Regex(rf'^{stem}(?:/init)?\.sls(?![\s\S])')}
+        query = {**self.build_file_set_filter(file_set), 'path': Regex(rf'^{stem}(?:/init)?\.sls(?![\s\S])')}
         return await self.get_list(query, session=session, projection_model=PathProjectionSchema)
 
     @override
@@ -128,6 +126,9 @@ class FileRepository(WorkingCopyRepository[FileModel, FileCreateSchema]):
             if exc.key_fields == set(FILE_PATH_FIELDS):
                 raise FilePathConflictException(data.path) from None
             raise DuplicateKeyException() from None
+
+    async def insert_snapshot(self, files: list[FileCreateSchema], tx: MongoTransaction) -> None:
+        await BaseMongoRepository.bulk_create(self, files, session=tx.session)
 
     async def replace(self, file: FileModel, data: FileUpdateSchema, tx: MongoTransaction) -> None:
         try:

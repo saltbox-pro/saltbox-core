@@ -5,7 +5,7 @@ from pymongo.asynchronous.client_session import AsyncClientSession
 from pymongo.asynchronous.database import AsyncDatabase
 
 from saltbox_core.configuration_boxes.exceptions import SourceNotFoundException, SourceVersionMismatchException
-from saltbox_core.configuration_boxes.repositories.working_copy import WorkingCopyRepository
+from saltbox_core.configuration_boxes.repositories.base import ConfigurationBoxRepository
 from saltbox_core.configuration_boxes.schemas.source import SourceCreateSchema, SourceModel, SourceUpdateSchema
 from saltbox_sdk.db.mongo.config import get_mongo
 from saltbox_sdk.db.mongo.schemas_base import PyObjectId
@@ -13,8 +13,8 @@ from saltbox_sdk.db.mongo.transaction import MongoTransaction
 from saltbox_sdk.exceptions import DuplicateKeyException
 
 
-class SourceRepository(WorkingCopyRepository[SourceModel, SourceCreateSchema]):
-    class Meta(WorkingCopyRepository.Meta):
+class SourceRepository(ConfigurationBoxRepository[SourceModel, SourceCreateSchema]):
+    class Meta(ConfigurationBoxRepository.Meta):
         collection_name = 'configuration_box_sources'
 
     @override

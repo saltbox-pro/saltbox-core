@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Annotated, Any, Self
 
 from pydantic import AfterValidator, BaseModel, Field, model_validator
@@ -22,6 +23,12 @@ def _validate_path_components(path: str) -> str:
 
 WorkingCopyPath = Annotated[str, Field(max_length=MAX_PATH_LENGTH), AfterValidator(_validate_path_components)]
 Sha256Hex = Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]
+
+
+@dataclass(frozen=True)
+class FileSet:
+    source_id: PyObjectId
+    file_set_id: PyObjectId
 
 
 class FileModel(CreatedModifiedMixin, IDMixin):

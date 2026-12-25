@@ -109,6 +109,15 @@ class ObjectStore:
             msg = f'File content unavailable: {path}'
             raise ConfigurationBoxStorageException(msg) from None
 
+    async def verify(self, content_id: PyObjectId, size: int, sha256_hex: str, *, path: str) -> bytes:
+        digest = sha256()
+        async for chunk in self.read_chunks(content_id, size, path=path):
+            digest.update(chunk)
+        if digest.hexdigest() != sha256_hex:
+            msg = f'File checksum mismatch: {path}'
+            raise ConfigurationBoxStorageException(msg)
+        return digest.digest()
+
     async def open_stream(self, content_id: PyObjectId, size: int, *, path: str) -> AsyncGenerator[bytes, None]:
         stream = self.read_chunks(content_id, size, path=path)
         # Surface open and first-read errors before the caller sends response headers.

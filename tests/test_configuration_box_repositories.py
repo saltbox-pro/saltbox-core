@@ -16,8 +16,10 @@ from saltbox_core.configuration_boxes.exceptions import (
     TemplateNotFoundException,
 )
 from saltbox_core.configuration_boxes.repositories.file import FileRepository
+from saltbox_core.configuration_boxes.repositories.revision import RevisionRepository
 from saltbox_core.configuration_boxes.repositories.source import SourceRepository
-from saltbox_core.configuration_boxes.schemas.file import FileCreateSchema, FileModel, FileUpdateSchema
+from saltbox_core.configuration_boxes.schemas.file import FileCreateSchema, FileModel, FileSet, FileUpdateSchema
+from saltbox_core.configuration_boxes.schemas.revision import RevisionCreateSchema
 from saltbox_core.configuration_boxes.schemas.source import (
     SourceCreateSchema,
     SourceModel,
@@ -181,6 +183,10 @@ def test_patch_distinguishes_null_from_omitted():
 @pytest.mark.parametrize(
     ('repository', 'data'),
     [
+        (
+            RevisionRepository,
+            RevisionCreateSchema(source_id=PyObjectId(), source_version=0, file_set_id=PyObjectId(), checksum='c' * 64),
+        ),
         (SourceRepository, SourceCreateSchema(title='Example', description=None, file_set_id=PyObjectId())),
         (
             FileRepository,
@@ -212,16 +218,16 @@ async def test_insert_requires_active_transaction(mocked_db, mocker, repository,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('repository', [SourceRepository, FileRepository])
+@pytest.mark.parametrize('repository', [SourceRepository, FileRepository, RevisionRepository])
 async def test_generic_writes_are_disabled(mocked_db, repository):
     repo = repository(mocked_db)
     for operation in (repo.create, repo.update, repo.delete, repo.bulk_create, repo.bulk_update, repo.delete_many):
-        with pytest.raises(TypeError, match='working copy transaction'):
+        with pytest.raises(TypeError, match='configuration box transaction'):
             await operation({})
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('repository', [SourceRepository, FileRepository])
+@pytest.mark.parametrize('repository', [SourceRepository, FileRepository, RevisionRepository])
 async def test_arbitrary_pipelines_are_disabled(mocked_db, repository):
     repo = repository(mocked_db)
     with pytest.raises(TypeError, match='aggregation'):
@@ -268,7 +274,7 @@ async def test_missing_file_operations_report_only_the_path(mocked_db, mocker, s
         **update.model_dump(),
     )
     for operation in (
-        lambda: repo.get_by_path(snapshot, file.path, tx.session),
+        lambda: repo.get_by_path(FileSet(snapshot.id, snapshot.file_set_id), file.path, tx.session),
         lambda: repo.replace(file, update, tx),
         lambda: repo.remove(file, tx),
     ):
@@ -298,15 +304,25 @@ async def test_file_lookups_require_source_and_active_set(mocked_db):
             'modified': now,
         }
     )
-    assert (await repo.get_template(source, file_id, None)).id == file_id
-    assert (await repo.find_by_path(source, 'demo.box.json', None)).id == file_id
-    assert await repo.find_by_path(source, 'missing.box.json', None) is None
-    with pytest.raises(TypeError, match='active file set'):
+    file_set = FileSet(source.id, source.file_set_id)
+    assert (await repo.get_template(file_set, file_id, None)).id == file_id
+    assert (await repo.find_by_path(file_set, 'demo.box.json', None)).id == file_id
+    assert await repo.find_by_path(file_set, 'missing.box.json', None) is None
+    with pytest.raises(TypeError, match='file set'):
         await FileService(repo).get(file_id)
-    with pytest.raises(TypeError, match='active file set'):
+    with pytest.raises(TypeError, match='file set'):
         await repo.get_list({'source_id': source.id})
     for field in ('id', 'file_set_id'):
         other = source.model_copy(update={field: PyObjectId()})
-        assert await repo.find_by_path(other, 'demo.box.json', None) is None
+        assert await repo.find_by_path(FileSet(other.id, other.file_set_id), 'demo.box.json', None) is None
         with pytest.raises(TemplateNotFoundException):
-            await repo.get_template(other, file_id, None)
+            await repo.get_template(FileSet(other.id, other.file_set_id), file_id, None)
+
+
+@pytest.mark.asyncio
+async def test_revision_requires_a_source(mocked_db):
+    repo = RevisionRepository(mocked_db)
+    with pytest.raises(TypeError, match='require a source'):
+        await repo.get_list({})
+    with pytest.raises(TypeError, match='require a source'):
+        await repo.get(PyObjectId())
